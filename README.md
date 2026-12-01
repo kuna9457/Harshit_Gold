@@ -330,3 +330,17 @@ The **MT5 (XAUUSD)** tab connects to your broker through the MetaTrader 5 termin
 - **Live:** quotes are read tick by tick from the terminal, so the Live paper session works the same as on Binance.
 - **Chart signals:** press *Install indicator* (copies and compiles `mt5/GoldBotSignals.mq5`), drag **GoldBotSignals** onto a gold chart in MT5. The Live tab (toggle) and the "Draw these trades on the MT5 chart" button under a backtest write `gold_bot_signals.csv` to MT5's common Files folder; the indicator draws buy / sell arrows, exits, entry-to-exit lines (green win, red loss, yellow open) and the stop and target of an open trade.
 - Does not work on Render (no MT5 terminal there). Run the app locally for MT5.
+
+## MCX gold from Upstox
+
+Keys go in `.env` (copy `.env.example` to `.env`; it is git-ignored). Simplest is `UPSTOX_ACCESS_TOKEN` = an Upstox **Analytics Token** (read-only, 1 year: Developer Apps > Analytics > Generate Token). `UPSTOX_API_KEY` / `UPSTOX_API_SECRET` / `UPSTOX_REDIRECT_URI` are only for the daily login flow. On Render set `UPSTOX_ACCESS_TOKEN` in the dashboard.
+
+The **MCX (Upstox)** tab downloads 15m candles for the live GOLD / GOLDM / ... futures, and stitches them into one back-adjusted continuous series (switching contracts 10 days before expiry). It then appears under **Data** in Multi-timeframe and as a **Live market** (quote polled about once a second). Prices are Rs per 10 g; use the "MCX gold, Upstox data (INR per 10 g)" charges preset and capital in rupees.
+
+Limit: Upstox does not serve expired MCX contracts, so history starts when the oldest live contract was listed (about a year for GOLD). Downloaded contracts stay in `data/upstox/contracts/`, so the history grows if you update before each expiry.
+
+## Choosing the market (XAUUSD / Gold MCX / XAUUSDT)
+
+The sidebar **Market** box sets the price series for the Backtest, Regime lab and Parameter sweep tabs: XAUUSD (COMEX GC=F, USD, 2000 on), Gold MCX (rupee-converted XAUUSD, INR per 10 g, 2003 on), Gold MCX actual (Upstox, once downloaded) and XAUUSDT (Binance, Dec 2025 on). It is saved with the Save settings button.
+
+The **Gold MCX** tab builds the rupee-converted series (XAUUSD x USDINR x 10/31.1035 x (1 + import duty) x (1 + premium)), saves it in `data/mcx/`, compares it with real Upstox MCX prices, and can also build a 15m version from cached MT5 or Binance bars (MCX hours only) for the Multi-timeframe tab. The duty history is in `gold_bot/mcx.py` (DUTY) and is approximate.

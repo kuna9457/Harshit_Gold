@@ -196,7 +196,10 @@ def get_stream(symbol):
     with _REG:
         s = _STREAMS.get(symbol)
         if s is None or not s._thread.is_alive():
-            if symbol.startswith("MT5:"):
+            if symbol.startswith("UPX:"):
+                from . import upstox
+                s = _STREAMS[symbol] = upstox.UpstoxStream(symbol)
+            elif symbol.startswith("MT5:"):
                 from . import mt5
                 s = _STREAMS[symbol] = mt5.MT5Stream(symbol)
             else:

@@ -9,7 +9,7 @@ import json
 
 import pandas as pd
 
-from . import binance, mt5, mtf, store, ticks
+from . import binance, mt5, mtf, store, ticks, upstox
 from .config import DEFAULT_PARAMS, TIMEFRAMES
 
 
@@ -47,6 +47,11 @@ def stop_session():
     return s
 
 
+def feed(symbol):
+    """The data module for a market: Binance (PAXGUSDT / XAUUSDT), MetaTrader 5 ('MT5:...') or Upstox MCX ('UPX:...')."""
+    return mt5 if mt5.is_mt5(symbol) else upstox if upstox.is_upstox(symbol) else binance
+
+
 _BUILD = {}  # the closed-bar signal build, reused until the next 15m bar closes
 
 
@@ -59,7 +64,7 @@ def _closed(session, p, gold, raw, hmm, warmup_days):
     c = _BUILD.get("c")
     if c and c["key"] == key and now < c["until"]:
         return c
-    bars = mt5.klines(symbol, update=True) if mt5.is_mt5(symbol) else binance.klines(symbol, update=True)
+    bars = feed(symbol).klines(symbol, update=True)
     bars = bars[bars.index >= started - pd.Timedelta(days=warmup_days)]
     feat, base_tf = mtf.build(bars, gold, raw, p, hmm)
     # the next 15m bar to close finishes 30 minutes after the last closed bar opened; rebuild the moment it does.
@@ -118,8 +123,8 @@ def snapshot(session, gold, raw, hmm=None, warmup_days=400):
         out["price"] = dict(price=stream.mid, bid=stream.bid, ask=stream.ask, time=pd.Timestamp.now(tz="UTC").tz_localize(None), source="websocket")
     else:
         try:
-            out["price"] = {**(mt5.live_price(symbol) if mt5.is_mt5(symbol) else binance.live_price(symbol)),
-                            "source": "MT5 quote" if mt5.is_mt5(symbol) else "REST"}
+            out["price"] = {**feed(symbol).live_price(symbol),
+                            "source": "MT5 quote" if mt5.is_mt5(symbol) else "Upstox quote" if upstox.is_upstox(symbol) else "REST"}
         except Exception as e:
             out["price"] = dict(price=float(live_feat["Close"].iloc[-1]), bid=float("nan"), ask=float("nan"), time=None,
                                 error=str(e), source="last bar")

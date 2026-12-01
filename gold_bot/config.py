@@ -328,6 +328,10 @@ COST_PRESETS = {
     # MCX: brokerage ~Rs 20 an order, CTT 0.01% on sell, exchange + SEBI + stamp duty + 18% GST on brokerage.
     "MCX gold futures (India), approximate": {**_ZERO, "spread": 0.10, "slippage_bps": 1.0, "pct_buy": 0.0050,
                                               "pct_sell": 0.0130, "fixed_per_order": 0.28},
+    # MCX gold via Upstox data, prices in Rs per 10 g (the qty unit is 10 g; 100 units = the 1 kg GOLD lot).
+    # Brokerage Rs 20 + 18% GST per order; CTT 0.01% on sells; exchange, SEBI and stamp duty in the % rows. Spread 1 tick.
+    "MCX gold, Upstox data (INR per 10 g)": {**_ZERO, "spread": 2.0, "slippage_bps": 1.0, "pct_buy": 0.0050, "pct_sell": 0.0130,
+                                             "fixed_per_order": 23.6, "lot_size": 100.0},
     # Binance (Live tab markets). Spot fee 0.1% a side (0.075% paying in BNB); spot cannot be shorted.
     "Binance PAXGUSDT spot (0.1% fee)": {**_ZERO, "spread": 0.05, "slippage_bps": 2.0, "pct_buy": 0.10, "pct_sell": 0.10,
                                          "lot_size": 1.0},

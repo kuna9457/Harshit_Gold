@@ -1,10 +1,12 @@
 """Gold (XAUUSD) macro strategy backtester. Run with:  streamlit run app.py"""
+import json
+
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from gold_bot import binance, data, engine, features, live, mt5, mtf, store, ticks
+from gold_bot import binance, data, engine, features, journal, live, mcx, mcx_live, mt5, mtf, store, ticks, upstox
 from gold_bot import regime_hmm as hmm
 from gold_bot.config import (CATEGORY_ORDER, COST_FIELDS, COST_PRESETS, DATA_INPUTS, DEFAULT_COST_PRESET,
                              DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS, TIMEFRAMES)
@@ -43,7 +45,42 @@ def load(refresh_id):
 
 @st.cache_data(show_spinner="Loading Binance 15m gold bars (the first download takes a few minutes)...", ttl=900)
 def load_bars(symbol, refresh_id):
+    if upstox.is_upstox(symbol):
+        return upstox.klines(symbol, update=False)
+    if symbol.startswith(MCXSYN):
+        return mcx.load_intraday(symbol[len(MCXSYN):])
     return mt5.klines(symbol, update=False) if mt5.is_mt5(symbol) else binance.klines(symbol)
+
+
+def upstox_markets():
+    """MCX gold products with downloaded history."""
+    return [upstox.PREFIX + u for u in upstox.UNDERLYINGS if upstox._cached(u)]
+
+
+MCXSYN = "MCXSYN:"  # rupee-converted intraday XAUUSD saved by the Gold MCX tab
+BT_MARKETS = {
+    "XAUUSD": "XAUUSD: gold in USD per oz (COMEX GC=F daily, 2000 on)",
+    "MCX": "Gold MCX: INR per 10 g (rupee-converted XAUUSD incl. import duty, 2003 on)",
+    "MCX_UPX": "Gold MCX actual: Upstox GOLD futures (daily, about 1 year)",
+    "XAUUSDT": "XAUUSDT: Binance perpetual (daily, from Dec 2025)",
+}
+
+
+@st.cache_data(show_spinner="Preparing the market's daily bars...")
+def market_frame(market, refresh_id):
+    """Daily OHLCV of the chosen market, for the daily Backtest / Regime / Sweep tabs."""
+    g, r, _ = load(refresh_id)
+    if market == "MCX":
+        return mcx.daily(g, r["usdinr"])[["Open", "High", "Low", "Close", "Volume"]]
+    if market == "MCX_UPX":
+        return binance.resample(upstox.stitch("GOLD"), "1d")
+    if market == "XAUUSDT":
+        return binance.resample(binance.klines("XAUUSDT"), "1d")
+    return g
+
+
+def mcxsyn_markets():
+    return [MCXSYN + n for n in mcx.cached_intraday()]
 
 
 def mt5_markets():
@@ -53,6 +90,10 @@ def mt5_markets():
 
 
 def market_label(k):
+    if k.startswith(MCXSYN):
+        return f"Gold MCX 15m, rupee-converted {k[len(MCXSYN):].replace('MT5_', 'MT5 ')} (INR per 10 g, MCX hours)"
+    if upstox.is_upstox(k):
+        return f"MCX {upstox.name_of(k)} futures via Upstox (INR per 10 g, continuous)"
     if mt5.is_mt5(k):
         return f"{mt5.name_of(k)} from MetaTrader 5 (broker XAUUSD, tick volume)"
     return binance.MARKETS[k]["label"] if k in binance.MARKETS else k
@@ -71,10 +112,8 @@ def _cast(name, v):
     return bool(v) if isinstance(d, bool) else (v if isinstance(d, str) or PARAMS[name]["kind"] == "choice" else type(d)(v))
 
 
-if "settings_loaded" not in ss:
-    # first run of this browser session: start from the settings saved with the Save button, if there are any
-    saved = store.load_settings() or {}
-    ss["saved_info"] = saved.get("saved")
+def apply_settings(saved):
+    """Puts saved settings (from the Save button or a named copy) into the sidebar widgets."""
     for k, v in (saved.get("params") or {}).items():
         if k in DEFAULT_PARAMS:
             try:
@@ -88,6 +127,15 @@ if "settings_loaded" not in ss:
             ss[f"c_{k}"] = float(v)
     ss["capital"] = int(saved.get("capital", 100_000))
     ss["rf_pct"] = float(saved.get("rf_pct", 4.0))
+    if saved.get("bt_market"):
+        ss["bt_market"] = saved["bt_market"]
+
+
+if "settings_loaded" not in ss:
+    # first run of this browser session: start from the settings saved with the Save button, if there are any
+    saved = store.load_settings() or {}
+    ss["saved_info"] = saved.get("saved")
+    apply_settings(saved)
     ss["settings_loaded"] = True
 for k, v in DEFAULT_PARAMS.items():
     ss.setdefault(f"p_{k}", v)
@@ -96,17 +144,43 @@ for k, v in COST_PRESETS[ss["cost_preset"]].items():
     ss.setdefault(f"c_{k}", float(v))
 ss.setdefault("capital", 100_000)
 ss.setdefault("rf_pct", 4.0)
+ss.setdefault("bt_market", "XAUUSD")
 
 
 def current_settings():
     return dict(params={k: ss[f"p_{k}"] for k in PARAMS}, cost_preset=ss["cost_preset"],
-                costs={k: ss[f"c_{k}"] for k in COST_FIELDS}, capital=ss["capital"], rf_pct=ss["rf_pct"])
+                costs={k: ss[f"c_{k}"] for k in COST_FIELDS}, capital=ss["capital"], rf_pct=ss["rf_pct"],
+                bt_market=ss["bt_market"])
 
 
 def save_settings():
+    """Saves the sidebar as the startup settings and, when a name is typed, also as a named copy to load later."""
     store.save_settings(current_settings())
+    name = (ss.get("settings_name") or "").strip()
     ss["saved_info"] = "just now"
+    if name:
+        ss["settings_pick"] = store.save_named(name, current_settings())
+        ss["saved_info"] = f"just now, also as '{ss['settings_pick']}'"
     ss["saved_snapshot"] = repr(current_settings())
+
+
+def load_named_settings():
+    name = ss.get("settings_pick")
+    if not name:
+        return
+    d = store.load_named(name)
+    apply_settings(d)
+    store.save_settings(current_settings())  # it also becomes the startup settings
+    ss["settings_name"] = name
+    ss["saved_info"] = f"loaded '{name}' (saved {d.get('saved', '?')})"
+    ss["saved_snapshot"] = repr(current_settings())
+
+
+def delete_named_settings():
+    name = ss.get("settings_pick")
+    if name:
+        store.delete_named(name)
+        ss["settings_pick"] = None
 
 
 ss.setdefault("saved_snapshot", repr(current_settings()) if ss.get("saved_info") else None)
@@ -175,11 +249,27 @@ gold, raw, status = load(ss["refresh_id"])
 # ---------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------
+gold_usd = gold  # COMEX gold in USD: macro factors and the multi-timeframe daily layer keep using it
 with st.sidebar:
     st.header("Backtest setup")
+    bt_opts = ["XAUUSD", "MCX"] + (["MCX_UPX"] if upstox._cached("GOLD") else []) + ["XAUUSDT"]
+    if ss["bt_market"] not in bt_opts:
+        ss["bt_market"] = "XAUUSD"
+    market = st.selectbox("Market", bt_opts, format_func=BT_MARKETS.get, key="bt_market",
+                          help="The price series the Backtest, Regime lab and Parameter sweep tabs trade. Macro factors are the same "
+                               "for every market. Gold MCX is XAUUSD converted to rupees per 10 g with USDINR and the import duty "
+                               "(see the Gold MCX tab). XAUUSDT has under a year of data, too short for most look-backs.")
+    try:
+        gold = market_frame(market, ss["refresh_id"])
+    except Exception as e:
+        st.error(f"Could not load {market}: {e}. Using XAUUSD.")
+        market = "XAUUSD"
+    cur_bt = "INR" if market.startswith("MCX") else "USDT" if market == "XAUUSDT" else "USD"
+    if cur_bt == "INR" and not ss["cost_preset"].startswith("MCX"):
+        st.caption("Gold MCX: pick an 'MCX ...' charges preset below and enter capital in rupees.")
     first, last = gold.index[0].date(), gold.index[-1].date()
-    start, end = st.slider("Test period", first, last, (first, last), format="YYYY-MM-DD")
-    capital = st.number_input("Initial capital (USD)", 1_000, 100_000_000, step=10_000, key="capital")
+    start, end = st.slider("Test period", first, last, (first, last), format="YYYY-MM-DD", key=f"period_{market}")
+    capital = st.number_input(f"Initial capital ({cur_bt})", 1_000, 1_000_000_000, step=10_000, key="capital")
     rf = st.number_input("Risk-free rate for Sharpe (% a year)", 0.0, 15.0, step=0.25, key="rf_pct") / 100
 
     with st.expander("Charges and brokerage", expanded=False):
@@ -189,9 +279,21 @@ with st.sidebar:
         st.caption("Presets are typical retail levels. Replace them with the numbers on your broker's contract note.")
 
     st.header("Strategy parameters")
+    st.text_input("Settings name", key="settings_name", placeholder="e.g. MCX daily v1, XAUUSD 4h trend",
+                  help="Optional. With a name, Save settings also keeps a named copy you can load again below. "
+                       "The same name overwrites that copy.")
     st.button("Save settings", type="primary", on_click=save_settings, key="save_settings_btn",
-              help="Saves every setting in this sidebar (parameters, ticks, charges, capital). They are loaded again whenever the app "
-                   "starts. Without this they reset each time the server restarts.")
+              help="Saves every setting in this sidebar (market, parameters, ticks, charges, capital). They are loaded again whenever "
+                   "the app starts. Without this they reset each time the server restarts.")
+    named = store.list_named()
+    if named:
+        if ss.get("settings_pick") not in named:
+            ss["settings_pick"] = None
+        st.selectbox("Saved settings", named, key="settings_pick", index=None, placeholder="Pick a saved name to load")
+        l1, l2 = st.columns(2)
+        l1.button("Load", on_click=load_named_settings, key="load_named_btn", disabled=not ss.get("settings_pick"),
+                  help="Replaces every sidebar setting with the saved copy.")
+        l2.button("Delete", on_click=delete_named_settings, key="delete_named_btn", disabled=not ss.get("settings_pick"))
     if ss.get("saved_snapshot") is None:
         st.caption("Nothing saved yet: settings reset when the app restarts.")
     elif ss["saved_snapshot"] != repr(current_settings()):
@@ -214,9 +316,484 @@ params = {k: ss[f"p_{k}"] for k in PARAMS}
 costs = {k: ss[f"c_{k}"] for k in COST_FIELDS}
 run_kw = dict(costs=costs, capital=capital, start=str(start), end=str(end), rf=rf, hmm=ss.get("hmm"))
 
+def mcx_records_section():
+    """Everything the live trader recorded (journal.py), from MongoDB or the local files."""
+    with st.expander("Recorded activity, signals, checks, trades, ticks", expanded=False):
+        db_on = journal.mongo() is not None
+        if db_on:
+            st.success(f"Recording to MongoDB, database '{store.store.db.name}'. Ticks are kept {journal.TICK_DAYS} days, the rest for good.")
+        elif store.error:
+            st.error(store.error)
+        else:
+            st.info("Recording to local files (data/live/journal), without ticks. Set MONGODB_URI in .env and restart the app to use MongoDB.")
+        if journal.STATE["error"]:
+            st.warning(journal.STATE["error"])
+        if journal.STATE["dropped"]:
+            st.warning(f"{journal.STATE['dropped']:,} records were dropped because the queue was full.")
+        if db_on and st.button("Copy this computer's saved files into MongoDB", key="rec_migrate",
+                               help="Settings, strategies, sessions and the trade log. Anything already in MongoDB is left as it is."):
+            try:
+                st.success(f"Copied: {store.migrate()}. Reload the page to use them.")
+            except Exception as e:
+                st.error(journal.mask(e))
+        a, b, c = st.columns([2, 1, 2])
+        kind = a.selectbox("Records", journal.KINDS, key="rec_kind")
+        n_rows = b.selectbox("Rows", [100, 500, 2000, 10000], index=1, key="rec_n")
+        sess_ = mcx_live.get()
+        only = c.checkbox("Only the running session", value=False, key="rec_only", disabled=sess_ is None)
+        if not st.toggle("Load records", key="rec_load"):
+            return
+        try:
+            st.caption(" · ".join(f"{k}: {v:,}" for k, v in journal.counts().items()) + " (all sessions)")
+            rdf = journal.read(kind, n_rows, sess_["started"] if sess_ and only else None)
+        except Exception as e:
+            st.error(f"Could not read the records: {journal.mask(e)[:200]}")
+            return
+        if rdf.empty:
+            st.caption("Nothing recorded yet.")
+            return
+        for col in rdf.columns:  # nested values and mixed types are shown as text
+            if rdf[col].dtype == object:
+                rdf[col] = rdf[col].map(lambda v: v if isinstance(v, str) else "" if v is None or v != v else
+                                        json.dumps(v, default=str, ensure_ascii=False))
+        st.dataframe(rdf, hide_index=True, width="stretch", height=420)
+        st.download_button("Download CSV", rdf.to_csv(index=False).encode("utf-8-sig"), f"mcx_{kind}.csv", "text/csv", key="rec_dl")
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def mcx_recorded(kind, limit, session=None):
+    return journal.read(kind, limit, session)
+
+
+def mcx_dashboard_body(trd, sess):
+    """Live P&L and trade analytics: the running session, or every closed trade ever recorded."""
+    st.markdown("### Dashboard: live P&L and trade analytics")
+    scope = "All recorded sessions"
+    if sess is not None:
+        scope = st.radio("Trades shown", ["This session", "All recorded sessions"], horizontal=True, key="mcxd_scope",
+                         label_visibility="collapsed")
+    money = lambda v, sign=True: "-" if v != v else f"Rs {v:+,.0f}" if sign else f"Rs {v:,.0f}"
+    num = lambda v, f_="{:.2f}": "-" if v != v else f_.format(v)
+
+    snap = trd.snap if trd is not None else None
+    if sess is not None and snap is None:
+        st.info("The trader is doing its first calculation..." + (f" Error: {trd.error}" if trd.error else ""))
+    if snap is not None:  # live money for the running session
+        pos, closed = snap["position"], snap["closed"]
+        lp = mcx_live.last_price(trd.stream)
+        px = lp if lp is not None else snap["price"]["price"]
+        unreal = (1 if pos["side"] == "Long" else -1) * pos["qty"] * (px - pos["entry_price"]) if pos is not None else 0.0
+        realised = float(closed["net_pnl"].sum()) if not closed.empty else 0.0
+        cap = sess["capital"]
+        equity = cap + realised + unreal
+        today = (pd.Timestamp.now(tz="UTC").tz_localize(None) + upstox.IST).normalize()
+        curve = snap["equity"]
+        before = curve[curve.index < today] if curve is not None else []
+        day = equity - (float(before.iloc[-1]) if len(before) else cap)
+        k = st.columns(5)
+        k[0].metric("Total P&L", money(realised + unreal), f"{(realised + unreal) / cap * 100:+.2f}% of capital")
+        k[1].metric("Today", money(day), f"{day / cap * 100:+.2f}%",
+                    help="Change in paper equity since the last close before today (IST). Exit charges of an open trade are not in it.")
+        k[2].metric("Realised", money(realised), f"{len(closed)} closed trade(s)", delta_color="off")
+        k[3].metric("Unrealised", money(unreal) if pos is not None else "-",
+                    "flat" if pos is None else f"{pos['side']} {pos['lots']:g} lot(s) @ {pos['entry_price']:,.0f}", delta_color="off")
+        k[4].metric("Paper equity", money(equity, False), f"start {money(cap, False)}", delta_color="off")
+
+    try:
+        if scope == "This session":
+            trades = snap["closed"] if snap is not None else pd.DataFrame()
+        else:
+            trades = mcx_recorded("trades", 10000)
+            if not trades.empty:
+                trades = trades[trades["status"] == "closed"]
+    except Exception as e:
+        st.error(f"Could not read the recorded trades: {journal.mask(e)[:200]}")
+        return
+
+    if trades.empty:
+        st.caption("No closed trades yet, so there are no trade analytics to show. They appear after the first exit.")
+    else:
+        m, t = mcx_live.trade_stats(trades)
+        st.markdown("**Closed trade analytics**" + ("" if scope == "This session" else " (all sessions together)"))
+        k = st.columns(5)
+        k[0].metric("Net P&L", money(m["net"]), f"charges {money(m['charges'], False)}", delta_color="off")
+        k[1].metric("Win rate", num(m["win_rate"], "{:.0f}%"), f"{m['wins']} won, {m['losses']} lost", delta_color="off")
+        k[2].metric("Profit factor", num(m["profit_factor"]), "gross wins / gross losses", delta_color="off")
+        k[3].metric("Average per trade", money(m["expectancy"]), f"{m['avg_r']:+.2f} R" if m["avg_r"] == m["avg_r"] else None,
+                    delta_color="off")
+        k[4].metric("Max drawdown", money(m["max_dd"]), "on closed trades", delta_color="off")
+        k = st.columns(5)
+        k[0].metric("Average win", money(m["avg_win"]))
+        k[1].metric("Average loss", money(m["avg_loss"]))
+        k[2].metric("Best trade", money(m["best"]))
+        k[3].metric("Worst trade", money(m["worst"]))
+        k[4].metric("Current streak", f"{abs(m['streak'])} {'win' if m['streak'] > 0 else 'loss'}(es)",
+                    f"avg hold {m['avg_bars']:.1f} day(s)" if m["avg_bars"] == m["avg_bars"] else None, delta_color="off")
+        a, b = st.columns(2)
+        n_ = list(range(1, len(t) + 1))
+        with a:
+            fig = go.Figure(go.Scatter(x=n_, y=t["cumulative"], mode="lines+markers", name="Cumulative",
+                                       line=dict(color=BLUE, width=2)))
+            fig.add_scatter(x=n_, y=t["drawdown"], name="Drawdown", fill="tozeroy", line=dict(color=RED, width=1))
+            chart(fig, 280, title="Cumulative realised P&L and drawdown", xaxis_title="closed trade", yaxis_title="Rs")
+        with b:
+            fig = go.Figure(go.Bar(x=n_, y=t["net_pnl"], marker_color=[AQUA if v > 0 else RED for v in t["net_pnl"]],
+                                   customdata=t["exit_date"].dt.strftime("%d %b %Y"),
+                                   hovertemplate="%{customdata}<br>Rs %{y:+,.0f}<extra></extra>"))
+            chart(fig, 280, title="P&L of each trade", xaxis_title="closed trade", yaxis_title="Rs", showlegend=False,
+                  hovermode="closest")
+
+        def group(col, title):
+            if col not in t:
+                return
+            g = t.groupby(col)["net_pnl"].agg(Trades="size", Wins=lambda x: int((x > 0).sum()), Net="sum", Average="mean")
+            g["Win %"] = g["Wins"] / g["Trades"] * 100
+            st.markdown(f"**{title}**")
+            st.dataframe(g.round(0).reset_index().rename(columns={col: title.replace("By ", "").title()}),
+                         hide_index=True, width="stretch")
+
+        t["month"] = t["exit_date"].dt.strftime("%Y-%m")
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            group("exit_reason", "By exit reason")
+        with g2:
+            group("side", "By side")
+        with g3:
+            group("month", "By month")
+
+    if snap is not None:
+        a, b = st.columns(2)
+        with a:
+            if snap["equity"] is not None and len(snap["equity"]) > 1:
+                fig = go.Figure(go.Scatter(x=snap["equity"].index, y=snap["equity"].values, line=dict(color=BLUE, width=2)))
+                chart(fig, 220, title="Paper equity since session start (daily)", yaxis_title="Rs", showlegend=False)
+            else:
+                st.caption("The daily equity curve appears after the second trading day.")
+        with b:
+            try:
+                ph = mcx_recorded("positions", 1500, sess["started"])
+            except Exception:
+                ph = pd.DataFrame()
+            if len(ph) > 1:
+                fig = go.Figure(go.Scatter(x=ph["time_ist"], y=ph["pnl"], mode="lines", line=dict(color=ORANGE, width=1.5)))
+                chart(fig, 220, title="Open position P&L, recorded each minute (IST)", yaxis_title="Rs", showlegend=False)
+            else:
+                st.caption("The minute-by-minute open position P&L appears while a position is open and the market is ticking.")
+
+    if not trades.empty:
+        st.markdown(f"**Trade log ({len(t)} closed, newest first)**")
+        show = t.drop(columns=[x for x in ("regime", "hmm_state", "size_mult", "month", "time_ist", "updated", "status", "stop", "target")
+                               if x in t]).iloc[::-1]
+        st.dataframe(show.round(2), hide_index=True, width="stretch", height=min(38 + 35 * len(show), 420))
+        st.download_button("Download trades CSV", show.to_csv(index=False).encode("utf-8-sig"), "mcx_trades.csv", "text/csv",
+                           key="mcxd_dl")
+
+
+def mcx_live_section():
+    """Gold MCX tab: the sidebar's DAILY strategy run live (paper) on real MCX futures prices from Upstox."""
+    st.subheader("Live paper trading on real MCX prices (sidebar strategy)")
+    st.caption("Runs the strategy in the sidebar exactly as the Backtest tab does (daily score from rupee-converted gold and the "
+               "macro data), but trades the real MCX front-month future on Upstox's websocket feed: the first trade of the day "
+               "fills that day's entry or exit at the open, and every tick is checked against the stop and target the moment "
+               "it arrives. Whole lots only. Paper only: no order is sent. The trader runs inside the app's server, so it "
+               "keeps going with the browser closed, as long as the app (streamlit) itself keeps running.")
+    if not upstox.configured():
+        st.warning("Add your Upstox token first (Token section lower down in this tab).")
+        mcx_dashboard_body(None, None)
+        return
+    sess = mcx_live.get()
+    if sess is None:
+        a, c3 = st.columns(2)
+        und = a.selectbox("Contract", list(mcx_live.LOT_UNITS), key="mcxl_und",
+                          format_func=lambda k: f"{k}: {upstox.UNDERLYINGS[k]}",
+                          help="GOLD is 1 kg a lot (about Rs 1.3 crore of gold); GOLDM 100 g; GOLDTEN 10 g; GOLDPETAL 1 g.")
+        presets = list(COST_PRESETS)
+        side_pre = ss["cost_preset"]
+        pre = c3.selectbox("Charges", presets, key="mcxl_pre",
+                           index=presets.index(side_pre if side_pre.startswith("MCX") else "MCX gold, Upstox data (INR per 10 g)"),
+                           help="The sidebar's charges (with your edits) when its preset is picked, otherwise the preset's values.")
+        lcosts = dict(costs) if pre == side_pre else dict(COST_PRESETS[pre])
+        if not market.startswith("MCX"):
+            st.info("The sidebar market is not Gold MCX. The strategy settings are still used, but check they are the ones "
+                    "you backtested on Gold MCX (load a saved MCX setting in the sidebar).")
+        factors_on = ", ".join(FACTORS[k]["label"] for k in FACTORS if params[f"inc_{k}"] and params[f"w_{k}"] > 0) or "none"
+        size_txt = (f"{params['alloc_pct']:.0f}% of capital" if params["sizing_mode"] == "allocation"
+                    else f"risk {params['risk_pct']}% a trade") + f", leverage cap {params['max_leverage']}x"
+        name_txt = f" ({ss['settings_name']})" if ss.get("settings_name") else ""
+        st.markdown(f"**Sidebar strategy{name_txt}:** factors {factors_on}  \n"
+                    f"entry at score {params['entry_threshold']:+.2f}, exit at {params['exit_threshold']:+.2f}, "
+                    f"stop {params['sl_atr_mult']} x ATR{'' if params['use_sl'] else ' (off)'}, target {params['tp_rr']} x stop"
+                    f"{'' if params['use_tp'] else ' (off)'}, shorts {'on' if params['allow_short'] else 'off'}, size {size_txt}")
+        if params["use_hmm_gate"]:
+            st.caption("The HMM gate is not used live (it needs a trained model); everything else is.")
+
+        mode = st.radio("Position size", ["By capital", "By lots"], horizontal=True, key="mcxl_mode",
+                        help="By capital: you enter the capital and the strategy's sizing rule (sidebar) decides the lots, rounded "
+                             "down to whole lots, so the lots grow and shrink with the paper equity. By lots: every trade is exactly "
+                             "this many lots, and the capital is worked out for you from the same sizing rule.")
+        lot = mcx_live.LOT_UNITS[und]
+        q = fr = None
+        try:
+            q, fr = upstox.live_price(upstox.PREFIX + und), upstox.front(und)
+        except Exception as e:
+            st.warning(f"No live MCX quote right now: {e}")
+        fixed_lots, lcap = None, None
+        b, m_ = st.columns(2)
+        if mode == "By lots":
+            fixed_lots = int(b.number_input("Lots per trade", 1, 1000, 1, step=1, key="mcxl_lots"))
+            if q is not None:
+                lcap, stop_dist = mcx_live.capital_for_lots(params, und, fixed_lots, q["price"])
+                m_.metric("Capital (set automatically)", f"Rs {lcap:,.0f}",
+                          f"{fixed_lots} x {lot} x 10 g = Rs {fixed_lots * lot * q['price']:,.0f} of gold", delta_color="off")
+                how = (f"lot value / {min(params['alloc_pct'] / 100, params['max_leverage']):g} (allocation {params['alloc_pct']:.0f}%, "
+                       f"leverage cap {params['max_leverage']}x)" if params["sizing_mode"] == "allocation" else
+                       f"risk {params['risk_pct']}% = {fixed_lots} lot(s) x stop of Rs {stop_dist:,.0f} per 10 g "
+                       f"({params['sl_atr_mult']} x today's MCX ATR)")
+                st.caption(f"Capital = {how}. It is the base for the P&L % and equity; trades stay at {fixed_lots} lot(s) "
+                           "whatever the equity does.")
+            else:
+                st.caption("The capital is worked out from the live price; it will show once a quote is available.")
+        else:
+            default_cap = int(capital) if market.startswith("MCX") else 1_000_000
+            lcap = float(b.number_input("Paper capital (INR)", 10_000, 1_000_000_000, default_cap, step=100_000, key="mcxl_cap"))
+            if q is not None:
+                if params["sizing_mode"] == "allocation":
+                    units = lcap * params["alloc_pct"] / 100 / q["price"]
+                else:
+                    units = lcap * params["risk_pct"] / 100 / mcx_live.capital_for_lots(params, und, 1, q["price"])[1]
+                units = min(units, lcap * params["max_leverage"] / q["price"])
+                lots_now = int(units // lot)
+                m_.metric("Lots at today's price", f"{lots_now}", f"one lot = Rs {q['price'] * lot:,.0f} of gold", delta_color="off")
+                if lots_now == 0:
+                    st.warning("The capital is too small for one lot with these sizing settings, so no trade would be opened. "
+                               "Raise the capital, use 'By lots', or pick a smaller contract (GOLDM, GOLDTEN).")
+        if q is not None:
+            n_m = fixed_lots if mode == "By lots" else max(lots_now, 1)
+            try:
+                mg = upstox.margin(und, n_m)
+                st.caption(f"Follows {fr['trading_symbol']} (Rs {q['price']:,.0f} per 10 g). Upstox margin for {n_m} lot(s) "
+                           f"held overnight: Rs {mg:,.0f} (what a real account would need; paper trading does not use it).")
+            except Exception as e:
+                st.caption(f"Follows {fr['trading_symbol']} (Rs {q['price']:,.0f} per 10 g). Margin unavailable: {e}")
+        if st.button("Start live paper trading", type="primary", key="mcxl_start", disabled=lcap is None):
+            mcx_live.start(params, und, lcosts, lcap, ss.get("settings_name") or "Sidebar settings", fixed_lots=fixed_lots)
+            st.rerun()
+        st.divider()
+        mcx_dashboard_body(None, None)
+        return
+
+    sp = {**DEFAULT_PARAMS, **sess["params"]}
+    started = pd.Timestamp(sess["started"])
+    st.markdown(f"**Running:** '{sess['strategy']}' on **MCX {sess['underlying']}** since {started + upstox.IST:%d %b %H:%M} IST, "
+                f"paper capital Rs {sess['capital']:,.0f}, "
+                + (f"fixed {sp['fixed_lots']} lot(s) a trade, " if sp.get("fixed_lots") else "lots from capital, ")
+                + f"one lot = {sp['lot_units']} x 10 g. "
+                "The strategy settings were frozen when the session started.")
+    trd = mcx_live.trader(sess)  # runs on the websocket ticks in the server, with or without this page open
+    stream = trd.stream
+    a, b, c3 = st.columns(3)
+    auto = a.toggle("Live screen", value=True, key="mcxl_auto",
+                    help="Only redraws this page. Trading does not depend on it: entries, stops and targets are acted on by "
+                         "the trader the moment a websocket tick arrives.")
+    every = b.selectbox("Redraw the trade panel", [1, 2, 5, 15, 30], index=1, format_func=lambda v: f"every {v} s", key="mcxl_every")
+    if c3.button("Stop session", key="mcxl_stop"):
+        mcx_live.stop()
+        st.rerun()
+
+    @st.fragment(run_every=f"{every}s" if auto else None)
+    def mcx_dashboard():
+        mcx_dashboard_body(trd, sess)
+
+    mcx_dashboard()
+    st.markdown("### Live feed, position and checklist")
+
+    @st.fragment(run_every="1s" if auto else None)
+    def mcx_tick_panel():
+        """Every websocket tick: last traded price, best bid / ask, how old the last message and the last trade are."""
+        stt = stream.status()
+        if not stt["connected"]:
+            st.warning(f"Upstox websocket not connected ({stt['error'] or 'connecting...'}), reconnects {stt['reconnects']}. "
+                       "Check the token in .env (a daily login token expires at 03:30 IST).")
+        c = st.columns(6)
+        ltt_ist = pd.Timestamp(stream.ltt, unit="s") + upstox.IST if stream.ltt else None
+        c[0].metric("Last traded price", f"{stream.last:,.0f}" if stream.last == stream.last else "waiting",
+                    f"{stream.last_qty:g} lot(s) at {ltt_ist:%H:%M:%S} IST" if ltt_ist is not None else None, delta_color="off")
+        c[1].metric("Best bid / ask", f"{stream.bid:,.0f} / {stream.ask:,.0f}" if stream.bid == stream.bid else "-",
+                    f"spread {stream.ask - stream.bid:,.0f}" if stream.bid == stream.bid else None, delta_color="off")
+        c[2].metric("Tick age", f"{stt['age']:.1f} s" if stt["age"] != float("inf") else "-",
+                    "since the last websocket message", delta_color="off")
+        c[3].metric("Last trade age", f"{stt['trade_age']:.1f} s" if stt["trade_age"] != float("inf") else "-",
+                    f"feed delay {max(stt['latency'], 0) * 1000:,.0f} ms" if stt["latency"] == stt["latency"] else None, delta_color="off")
+        c[4].metric("Ticks per second", f"{stt['rate']:.1f}", f"{stt['messages']:,} messages, {stt['trades']:,} trades", delta_color="off")
+        c[5].metric("Feed", "websocket" if stt["connected"] else "down",
+                    f"{stt['contract']} | {stt['market'] or 'status ?'} | {stt['reconnects']} reconnects", delta_color="off")
+        left, right = st.columns([3, 2])
+        with left:
+            lt = stream.recent_ltp(300)
+            if len(lt) > 1:
+                fig = go.Figure(go.Scatter(x=lt["time"] + upstox.IST, y=lt["ltp"], mode="lines", name="Last traded",
+                                           line=dict(color=BLUE, width=1.3, shape="hv")))
+                md = stream.recent_mid(300)
+                if len(md) > 1:
+                    fig.add_scatter(x=md["time"] + upstox.IST, y=md["mid"], mode="lines", name="Mid (bid / ask)",
+                                    line=dict(color=GREY, width=1, shape="hv", dash="dot"))
+                chart(fig, 230, title="Last 5 minutes, every tick (IST)", yaxis_title="Rs per 10 g")
+            else:
+                st.caption("Waiting for ticks...")
+        with right:
+            st.caption("Trade tape (aggressor = traded at the ask: buy, at the bid: sell)")
+            tp = stream.tape(8)
+            if len(tp):
+                st.dataframe(tp, hide_index=True, width="stretch")
+            else:
+                st.caption("No trades yet.")
+        tl = trd.trigger_log
+        st.caption(f"Trader: {trd.ticks:,} ticks checked, {trd.recalcs} recalculations"
+                   + (f"; last: {tl[-1][1]} at {tl[-1][0]:%H:%M:%S} IST ({trd.last_calc_ms:,.0f} ms)" if tl else "")
+                   + (f". Error: {trd.error}" if trd.error else ""))
+
+    mcx_tick_panel()
+
+    @st.fragment(run_every=f"{every}s" if auto else None)
+    def mcx_live_panel():
+        snap = trd.snap
+        if snap is None:
+            st.info("The trader is doing its first calculation..." + (f" Error: {trd.error}" if trd.error else ""))
+            return
+        pos, f, closed = snap["position"], snap["feat"], snap["closed"]
+        lp = mcx_live.last_price(stream)
+        pr = dict(snap["price"], price=lp) if lp is not None else snap["price"]
+        if pos is not None and lp is not None:  # P&L at this tick (the position itself only changes on trader ticks)
+            pos = dict(pos, unrealised_pnl=(1 if pos["side"] == "Long" else -1) * pos["qty"] * (lp - pos["entry_price"]))
+        stt = stream.status()
+        now_ist = pd.Timestamp.now(tz="UTC").tz_localize(None) + upstox.IST
+        open_now = now_ist.dayofweek < 5 and 9 * 60 <= now_ist.hour * 60 + now_ist.minute < 23 * 60 + 30
+        if not stt["connected"]:
+            st.warning(f"Upstox quote feed not connected ({stt['error'] or 'connecting...'}). "
+                       + ("" if open_now else "MCX is closed now (09:00 to 23:30 IST, weekdays)."))
+        elif not open_now:
+            st.info("MCX is closed now (09:00 to 23:30 IST, weekdays). Prices are the last quotes.")
+        c = st.columns(3)
+        trg = snap.get("trigger") or {}
+        c[0].metric("Trader's last action", trg.get("reason", "-").split(" (")[0],
+                    f"{trg['at'] + upstox.IST:%H:%M:%S} IST" + (f" at {trg['price']:,.0f}" if trg.get("price") else "")
+                    if trg.get("at") is not None else None, delta_color="off")
+        c[1].metric("Position", "Flat" if pos is None else f"{pos['side']} {pos['lots']:g} lot(s)",
+                    None if pos is None else f"entry {pos['entry_price']:,.0f} on {pd.Timestamp(pos['entry_date']):%d %b}",
+                    delta_color="off")
+        c[2].metric("Stop", "-" if pos is None or not snap["stop"] else f"{snap['stop']:,.0f}",
+                    None if pos is None or not snap["target"] else f"target {snap['target']:,.0f}", delta_color="off")
+        st.markdown(f"**Next:** {snap['next']}")
+        live_px = lp if lp is not None else pr["price"]
+
+        # ---- open position
+        st.markdown("#### Open position")
+        pdt = mcx_live.position_details(snap, sess, live_px)
+        if pdt is None:
+            st.caption("Flat: no open position.")
+        else:
+            k1, k2 = st.columns([2, 3])
+            with k1:
+                st.dataframe(pdt["table"], hide_index=True, width="stretch", height=565)
+            with k2:
+                c_ = st.columns(3)
+                c_[0].metric("Unrealised P&L", f"Rs {pdt['pnl']:+,.0f}", f"{pdt['r']:+.2f} R")
+                c_[1].metric("To stop", "-" if not pdt["stop"] else f"{abs(live_px - pdt['stop']):,.0f}",
+                             None if not pdt["stop"] else f"{abs(live_px - pdt['stop']) / live_px * 100:.2f}%", delta_color="off")
+                c_[2].metric("To target", "-" if not pdt["target"] else f"{abs(pdt['target'] - live_px):,.0f}",
+                             None if not pdt["target"] else f"{abs(pdt['target'] - live_px) / live_px * 100:.2f}%", delta_color="off")
+                # where the price sits between stop and target
+                lv = [("Stop", pdt["stop"], RED), ("Worst", pdt["worst"], ORANGE), ("Entry", pdt["entry"], GREY),
+                      ("Best", pdt["best"], AQUA), ("Target", pdt["target"], AQUA), ("Live", live_px, BLUE)]
+                lv = [x for x in lv if x[1]]
+                fig = go.Figure()
+                for i_, (n_, v_, col_) in enumerate(lv):
+                    fig.add_scatter(x=[v_], y=[0], mode="markers+text", text=[f"{n_}<br>{v_:,.0f}"],
+                                    textposition="top center" if i_ % 2 == 0 else "bottom center",
+                                    marker=dict(size=16 if n_ == "Live" else 11, color=col_,
+                                                symbol="diamond" if n_ == "Live" else "line-ns-open" if n_ in ("Stop", "Target") else "circle",
+                                                line=dict(width=3, color=col_)), name=n_, showlegend=False)
+                lo_, hi_ = min(v for _, v, _ in lv), max(v for _, v, _ in lv)
+                fig.add_shape(type="line", x0=lo_, x1=hi_, y0=0, y1=0, line=dict(color=GREY, width=2))
+                chart(fig, 230, title=f"{pdt['side']}: price between stop and target (best / worst = since entry)",
+                      yaxis=dict(visible=False, range=[-1, 1]), hovermode="closest")
+
+        # ---- live checklist with lights
+        st.markdown("#### Live checklist: what passes and what blocks")
+        fdf, gdf, (vl, vtxt) = mcx_live.checklist(snap, sess, live_px)
+        st.markdown(f"### {vl} {vtxt}")
+        st.caption("🟢 passes / supports the trade · 🔴 blocks or works against it · ⚪ off or not relevant · 🟡 updating. "
+                   "Factors are read for the side being traded (or a long when flat and shorts are off).")
+        g1, g2 = st.columns([3, 2])
+        with g1:
+            st.markdown("**Factors in the daily score**")
+            st.dataframe(fdf, hide_index=True, width="stretch",
+                         column_config={"Raw value": st.column_config.NumberColumn(format="%.4f"),
+                                        "Z-score": st.column_config.NumberColumn(format="%+.2f"),
+                                        "Signal (-1..+1)": st.column_config.NumberColumn(format="%+.2f"),
+                                        "Adds to score": st.column_config.NumberColumn(format="%+.3f")})
+            st.caption(f"Final score = sum of 'Adds to score' = {fdf['Adds to score'].sum():+.3f}.")
+        with g2:
+            st.markdown("**Gates, filters and exits**")
+            st.dataframe(gdf, hide_index=True, width="stretch", height=495)
+        m = snap["macro"]
+        st.caption(f"Daily signal data up to {m['last_day']:%a %d %b} (downloaded {m['fetched'] + upstox.IST:%d %b %H:%M} IST)"
+                   + (", downloading the newest day now..." if m["updating"] else "")
+                   + (f". Last download failed: {m['error']}" if m.get("error") else "")
+                   + ". Each day's signal is ready after the COMEX close (about 03:30 IST) and is acted on at the 09:00 IST MCX open.")
+        late = [d for d in snap["late_days"] if d >= started.normalize()]
+        if late:
+            st.warning("These signals arrived after the next MCX open (the app was not running then), so they were acted on "
+                       "one day later: " + ", ".join(f"{d:%d %b}" for d in late))
+        w = f[f.index >= f.index[-1] - pd.Timedelta(days=90)]
+        fig = go.Figure(go.Candlestick(x=w.index, open=w["Open"], high=w["High"], low=w["Low"], close=w["Close"],
+                                       showlegend=False, name="MCX"))
+        fig.add_hline(y=pr["price"], line=dict(color=BLUE, dash="dot"), annotation_text="live")
+        if started >= w.index[0]:
+            fig.add_vline(x=started, line=dict(color=GREY, dash="dash"))
+        res = snap["res"]
+        if res is not None and not res["trades"].empty:
+            t = res["trades"]
+            fig.add_scatter(x=t["entry_date"], y=t["entry_price"], mode="markers", name="Entry",
+                            marker=dict(symbol="triangle-up", size=12, color=AQUA))
+            tc = t[t["exit_reason"] != "End of test"]
+            fig.add_scatter(x=tc["exit_date"], y=tc["exit_price"], mode="markers", name="Exit",
+                            marker=dict(symbol="triangle-down", size=12, color=RED))
+        if snap["stop"]:
+            fig.add_hline(y=snap["stop"], line=dict(color=RED, width=1), annotation_text="stop")
+        if snap["target"]:
+            fig.add_hline(y=snap["target"], line=dict(color=AQUA, width=1), annotation_text="target")
+        chart(fig, 360, title=f"MCX {sess['underlying']} daily (real futures, continuous), last 90 days; dashed line = session start",
+              xaxis_rangeslider_visible=False, hovermode="closest", yaxis_title="Rs per 10 g")
+        st.caption(f"Positions as of the trader's last recalculation; P&L at the latest tick. Entries and exits are logged to "
+                   "data/live/events.csv with the time of the tick that triggered them.")
+
+    mcx_live_panel()
+
+    with st.expander("Settings in use (frozen when this session started)", expanded=False):
+        fac_t, other_t, ses_t = mcx_live.settings_tables(sess)
+        st.markdown("**Session**")
+        st.dataframe(ses_t, hide_index=True, width="stretch")
+        st.markdown("**Factors** (🟢 = in the score)")
+        st.dataframe(fac_t, hide_index=True, width="stretch")
+        st.markdown("**All other settings the live trader uses**")
+        st.dataframe(other_t, hide_index=True, width="stretch", height=600)
+
+
+if st.query_params.get("code") and upstox.login_url():
+    # back from the Upstox login page: swap the one-time code for a token, then clean the address bar
+    _code = st.query_params["code"]
+    st.query_params.clear()
+    try:
+        upstox.exchange_code(_code)
+        st.toast(f"Upstox login saved (account: {upstox.check()}). The token lasts until 03:30 IST.")
+    except Exception as e:
+        st.error(f"Upstox login did not finish: {e}")
+
 st.title("Gold (XAUUSD) macro strategy backtester")
-tab_data, tab_bt, tab_regime, tab_sweep, tab_mtf, tab_mt5, tab_live = st.tabs(
-    ["Data and parameters", "Backtest", "Regime lab (rules vs HMM)", "Parameter sweep", "Multi-timeframe", "MT5 (XAUUSD)", "Live (paper)"])
+tab_data, tab_bt, tab_regime, tab_sweep, tab_mtf, tab_mt5, tab_mcx, tab_live = st.tabs(
+    ["Data and parameters", "Backtest", "Regime lab (rules vs HMM)", "Parameter sweep", "Multi-timeframe", "MT5 (XAUUSD)",
+     "Gold MCX", "Live (paper)"])
 
 # ---------------------------------------------------------
 # Tab 1: what goes in, how often it changes, what can be tweaked
@@ -792,8 +1369,10 @@ with tab_sweep:
 # ---------------------------------------------------------
 TF_COLOURS = {"15m": ORANGE, "1h": AQUA, "4h": BLUE, "1d": RED}
 GOLD_DAILY = "gold_daily"  # long-history source: the downloaded daily gold futures data (back to 2000), Daily layer only
+MCX_DAILY = "mcx_daily"    # the same, converted to MCX rupees per 10 g
 SOURCE_LABEL = {**{k: v["label"] for k, v in binance.MARKETS.items()},
-                GOLD_DAILY: "Gold futures daily, GC=F (back to 2000, Daily timeframe only)"}
+                GOLD_DAILY: "XAUUSD daily, COMEX GC=F (back to 2000, Daily timeframe only)",
+                MCX_DAILY: "Gold MCX daily, rupee-converted XAUUSD (2003 on, Daily timeframe only)"}
 WF, SB = "Walk-forward (tuned, out of sample)", "Sidebar settings (no tuning)"
 
 
@@ -831,18 +1410,28 @@ with tab_mtf:
                "ticked one times the entry. Tick timeframes in the sidebar under 'Include in backtest'; settings under 'Timeframes'. "
                "Every other sidebar setting (stops, sizing, volume / regime filters, charges) applies here too. Plan: MULTI_TIMEFRAME_PLAN.md.")
     a, b = st.columns([2, 3])
-    mtf_symbol = a.selectbox("Data", list(SOURCE_LABEL) + mt5_markets(), format_func=lambda k: SOURCE_LABEL.get(k) or market_label(k),
+    mtf_symbol = a.selectbox("Data", list(SOURCE_LABEL) + mt5_markets() + upstox_markets() + mcxsyn_markets(), format_func=lambda k: SOURCE_LABEL.get(k) or market_label(k),
                              key="mtf_symbol",
                              help="PAXGUSDT: intraday from Aug 2020 (the longest Binance has). XAUUSDT perpetual: only from Dec 2025, "
                                   "about 11 months, so results on it say little. Gold futures daily: 26 years, but only the Daily "
                                   "timeframe exists. Use it to check that settings found on a short intraday window also hold up over decades.")
-    daily_only = mtf_symbol == GOLD_DAILY
+    daily_only = mtf_symbol in (GOLD_DAILY, MCX_DAILY)
+    inr_src = mtf_symbol == MCX_DAILY or upstox.is_upstox(mtf_symbol) or mtf_symbol.startswith(MCXSYN)
+    mtf_gold = gold_usd
+    if mtf_symbol == MCX_DAILY:
+        try:
+            mtf_gold = market_frame("MCX", ss["refresh_id"])
+        except Exception as e:
+            st.error(f"Could not build the rupee-converted series: {e}")
     b.markdown("&nbsp;")
     b.markdown("trades on **daily** bars, the same strategy as the Backtest tab (timeframe ticks do not apply)" if daily_only else tf_summary(params))
-    if daily_only:
+    if inr_src:
+        st.info("Gold MCX data is in rupees per 10 g. Pick the 'MCX gold ... (INR per 10 g)' charges preset and set the initial capital "
+                "in rupees in the sidebar. Lots are not rounded: 1 unit = 10 g, the GOLD lot is 100 units.")
+    elif daily_only:
         st.info("Long-history mode: the downloaded daily gold futures data, 26 years. Pick a charges preset such as 'XAUUSD CFD ...' "
                 "in the sidebar, since Binance fees do not apply to this data.")
-    elif not ss["cost_preset"].startswith("Binance") or mt5.is_mt5(mtf_symbol):
+    elif not ss["cost_preset"].startswith("Binance") or mt5.is_mt5(mtf_symbol) or upstox.is_upstox(mtf_symbol):
         if not mt5.is_mt5(mtf_symbol):
             st.info("Charges come from the sidebar. For Binance pick a 'Binance ...' preset under 'Charges and brokerage'. "
                     "Intraday trades chase small moves, so charges decide most results here.")
@@ -857,7 +1446,7 @@ with tab_mtf:
     if not daily_only and bars is not None and not mtf.ticked(params):
         st.error("No timeframe is ticked. Tick at least one under 'Include in backtest'.")
     if daily_only or (bars is not None and mtf.ticked(params)):
-        idx_ = gold.index if daily_only else bars.index
+        idx_ = mtf_gold.index if daily_only else bars.index
         bfirst, blast = idx_[0].date(), idx_[-1].date()
         mstart, mend = st.slider("Test period", bfirst, blast, (bfirst, blast), format="YYYY-MM-DD", key=f"mtf_period_{mtf_symbol}")
         hmm_obj = ss.get("hmm") if params["use_hmm_gate"] else None
@@ -868,7 +1457,7 @@ with tab_mtf:
         if c1.button("Run multi-timeframe backtest", type="primary"):
             with st.spinner("Building signals on every timeframe and running the backtest..."):
                 try:
-                    ss["mtf_res"] = mtf.run(bars, gold, raw, params, costs, capital, str(mstart), str(mend), rf, hmm_obj)
+                    ss["mtf_res"] = mtf.run(bars, mtf_gold, raw, params, costs, capital, str(mstart), str(mend), rf, hmm_obj)
                     ss["mtf_inputs"] = mtf_inputs
                 except ValueError as e:
                     st.error(str(e))
@@ -883,7 +1472,7 @@ with tab_mtf:
             out = {}
             for j, (n, pv) in enumerate(runs.items()):
                 try:
-                    out[n] = engine.comparison_row(mtf.run(bars, gold, raw, pv, costs, capital, str(mstart), str(mend), rf, hmm_obj,
+                    out[n] = engine.comparison_row(mtf.run(bars, mtf_gold, raw, pv, costs, capital, str(mstart), str(mend), rf, hmm_obj,
                                                            with_gross=False))
                 except ValueError:
                     pass
@@ -1003,7 +1592,7 @@ with tab_mtf:
         if st.button("Train (walk-forward)", type="primary", disabled=not ranges, key="wf_go"):
             bar = st.progress(0.0, text="Training...")
             try:
-                ss["mtf_wf"] = mtf.walk_forward(bars, gold, raw, params, ranges, int(n_sets), int(train_days), int(test_days), score_by,
+                ss["mtf_wf"] = mtf.walk_forward(bars, mtf_gold, raw, params, ranges, int(n_sets), int(train_days), int(test_days), score_by,
                                                 int(min_tr), costs, capital, rf, hmm_obj, int(seed),
                                                 progress=lambda v: bar.progress(min(v, 1.0), text=f"Training... {v:.0%}"))
                 ss["mtf_wf_inputs"] = (params, costs, mtf_symbol)
@@ -1157,7 +1746,165 @@ with tab_mt5:
                         st.success(f"Wrote {n_} rows to {path_}. The chart should update within 2 seconds.")
 
 # ---------------------------------------------------------
-# Tab 7: live paper trading (Binance or MT5 feed)
+# Tab 7: Gold MCX: rupee-converted XAUUSD (long history) and real MCX futures from Upstox
+# ---------------------------------------------------------
+with tab_mcx:
+    mcx_live_section()
+    mcx_records_section()
+    st.divider()
+    st.subheader("Rupee-converted XAUUSD (long history for backtests)")
+    st.markdown("MCX price (Rs per 10 g) ≈ XAUUSD (USD per oz) × USDINR × 10 / 31.1035 × (1 + import duty) × (1 + local premium). "
+                "Real MCX history from Upstox is only about a year long, so this series stands in for MCX over 2003 to now. "
+                "It is saved in `data/mcx/` and used whenever you pick **Gold MCX** as the market.")
+    with st.expander("Import duty used (edit DUTY in gold_bot/mcx.py if you have better figures)"):
+        st.dataframe(pd.DataFrame(mcx.DUTY, columns=["From", "Duty %"]), hide_index=True)
+    k1, k2 = st.columns([1, 2])
+    prem = k1.number_input("Local premium / discount (%)", -10.0, 10.0, float(mcx.premium()), step=0.1, key="mcx_prem",
+                           help="Indian gold trades at a premium or discount to the landed price. 0 = landed price only. "
+                                "Use the Upstox comparison below to set it.")
+    if k2.button("Build and save the daily series", type="primary", key="mcx_build"):
+        mcx.set_premium(prem)
+        mcx.build_daily(gold_usd, raw["usdinr"], prem)
+        market_frame.clear()
+        st.success("Saved data/mcx/gold_inr_daily.csv")
+    md = mcx.load_daily()
+    if md is None:
+        st.caption("Not built yet (it is also built automatically the first time Gold MCX is picked as the market).")
+    else:
+        lr = md.iloc[-1]
+        c = st.columns(4)
+        c[0].metric("Latest (Rs per 10 g)", f"{lr['Close']:,.0f}", f"{md.index[-1]:%Y-%m-%d}", delta_color="off")
+        c[1].metric("XAUUSD", f"{lr['usd_close']:,.1f}")
+        c[2].metric("USDINR", f"{lr['usdinr']:.2f}")
+        c[3].metric("Import duty", f"{lr['duty_pct']:.2f}%", f"premium {mcx.premium():+.1f}%", delta_color="off")
+        fig = go.Figure(go.Scatter(x=md.index, y=md["Close"], line=dict(color=BLUE, width=1.2), name="Gold MCX (converted)"))
+        if upstox._cached("GOLD"):
+            try:
+                act = binance.resample(upstox.stitch("GOLD"), "1d")
+                fig.add_scatter(x=act.index, y=act["Close"], line=dict(color=RED, width=1.2), name="MCX GOLD actual (Upstox)")
+                cal = mcx.calibrate(md, act)
+                if cal:
+                    st.caption(f"Against real MCX over {cal['days']} days: median gap {cal['median_gap_pct']:+.2f}% "
+                               f"(latest {cal['last_gap_pct']:+.2f}%), daily-return correlation {cal['corr']:.3f}. "
+                               "The gap includes the futures carry and the local premium; put the median in 'Local premium' to match levels.")
+            except Exception as e:
+                st.caption(f"Upstox comparison unavailable: {e}")
+        chart(fig, 300, title="Gold MCX, rupee-converted (log scale)", yaxis_title="Rs per 10 g", yaxis_type="log")
+
+    st.markdown("**15-minute version** (for the Multi-timeframe tab): intraday XAUUSD converted with the previous day's USDINR, "
+                "kept to MCX hours (09:00 to 23:30 IST, weekdays).")
+    srcs = [f"MT5_{n}" for n in mt5.cached_symbols()] + [s_ for s_ in binance.MARKETS if (binance.STORE / f"{s_}_15m.csv").exists()]
+    if not srcs:
+        st.caption("No intraday XAUUSD cached yet: download MT5 history (MT5 tab) or Binance bars (Multi-timeframe tab) first.")
+    else:
+        i1, i2 = st.columns([2, 1])
+        src = i1.selectbox("Intraday XAUUSD source", srcs, key="mcx_src",
+                           help="MT5 = your broker's XAUUSD (closest to XAUUSD). PAXGUSDT = tokenised gold, from Aug 2020.")
+        if i2.button("Build and save 15m series", key="mcx_build15"):
+            with st.spinner("Converting..."):
+                b_usd = mt5.klines(mt5.PREFIX + src[4:], update=False) if src.startswith("MT5_") else binance.klines(src, update=False)
+                m15 = mcx.build_intraday(b_usd, raw["usdinr"], src, mcx.premium())
+                load_bars.clear()
+            st.success(f"Saved {len(m15):,} bars ({m15.index[0]:%Y-%m-%d} to {m15.index[-1]:%Y-%m-%d}). "
+                       "Pick it under Data in the Multi-timeframe tab.")
+        if mcx.cached_intraday():
+            st.caption("Saved 15m series: " + ", ".join(mcx.cached_intraday()))
+    st.divider()
+    st.subheader("Real MCX futures from Upstox")
+    st.caption("MCX gold futures data from Upstox (read only, no orders). The key is read from the .env file in the project folder "
+               "(copy .env.example to .env), or from the server's environment variables on Render.")
+    if not upstox.configured():
+        st.warning("No Upstox token yet. Two ways:")
+        st.markdown(
+            "**A. Analytics Token (recommended, lasts 1 year):** Upstox Developer Apps, **Analytics** tab, **Generate Token**. "
+            "Put it in `.env` as `UPSTOX_ACCESS_TOKEN=...` and reload, or paste it below.  \n"
+            "**B. Daily login:** put `UPSTOX_API_KEY`, `UPSTOX_API_SECRET` and `UPSTOX_REDIRECT_URI` in `.env`, then use the login link below "
+            "(the token lasts until about 3:30 am the next day).")
+    with st.expander("Token", expanded=not upstox.configured()):
+        t_in = st.text_input("Paste an access token or Analytics Token", type="password", key="upx_tok",
+                             help="Saved into the .env file on this computer, never shown again.")
+        if st.button("Save token", key="upx_save", disabled=not t_in):
+            v = t_in.strip()
+            if v.count(".") == 2 and len(v) > 100:  # tokens are long JWTs (three dot-separated parts)
+                upstox.save_token(v)
+                st.rerun()
+            elif len(v) < 40:  # a short value is the one-time login code: turn it into a token
+                try:
+                    upstox.exchange_code(v)
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"That looks like a login code, but Upstox did not accept it: {e}. A code works once and "
+                             "only for a few minutes; log in again and use the new one.")
+            else:
+                st.error("That does not look like an Upstox token (it should be a long text with two dots).")
+        url_ = upstox.login_url()
+        if url_:
+            red = upstox.os.environ.get("UPSTOX_REDIRECT_URI", "")
+            if red.startswith("https://127.0.0.1") or red.startswith("https://localhost"):
+                st.warning(f"Your redirect address `{red}` uses https, but this app runs on plain http, so after login the "
+                           "browser shows 'Invalid HTTP request'. Set it to `http://127.0.0.1:8501` in BOTH .env "
+                           "(UPSTOX_REDIRECT_URI) and your app on the Upstox developer page. Until then, copy the `code=` "
+                           "value from the address bar of that error page and paste it below.")
+            st.markdown(f"[Log in to Upstox]({url_}). With the redirect set to this app's address, the token is saved "
+                        "automatically after login. Otherwise paste the `code=...` value from the address bar here:")
+            code_ = st.text_input("Code from the redirect", key="upx_code")
+            if st.button("Get token", key="upx_exchange", disabled=not code_):
+                try:
+                    upstox.exchange_code(code_)
+                    st.success("Token saved.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(str(e))
+        if st.button("Reload .env", key="upx_reload"):
+            upstox.load_env(override=True)
+            st.rerun()
+    if upstox.configured():
+        try:
+            st.success(f"Upstox token works (account: {upstox.check()}).")
+        except Exception as e:
+            st.error(f"Upstox token problem: {e}")
+    u = st.selectbox("MCX gold product", list(upstox.UNDERLYINGS), format_func=lambda k: f"{k}: {upstox.UNDERLYINGS[k]}", key="upx_under")
+    try:
+        cs = upstox.contracts(u)
+        fr = upstox.front(u)
+        st.caption(f"Live contracts: {', '.join(cs['trading_symbol'])}. The bot follows **{fr['trading_symbol']}** now "
+                   f"(switches to the next contract {upstox.ROLL_DAYS} days before expiry, before the delivery period).")
+        if upstox.configured():
+            q_ = upstox.quote_now(fr["instrument_key"])
+            c = st.columns(3)
+            c[0].metric(f"{fr['trading_symbol']} last", f"Rs {q_['price']:,.0f}")
+            c[1].metric("Bid / ask", f"{q_['bid']:,.0f} / {q_['ask']:,.0f}")
+            c[2].metric("Volume today (lots)", f"{q_['volume']:,.0f}")
+    except Exception as e:
+        st.error(f"Could not read the MCX contract list: {e}")
+    st.info("Upstox does not provide expired MCX contracts, so history starts when the oldest contract still trading was listed "
+            "(about a year for GOLD). Every contract you download stays saved in data/upstox/contracts/, so the history keeps "
+            "growing as contracts expire, as long as you update at least once before each expiry.")
+    if st.button(f"Download / update {u} history", type="primary", key="upx_dl", disabled=not upstox.configured()):
+        bar_ = st.progress(0.0, text="Downloading from Upstox...")
+        try:
+            upstox.update_contracts(u, how_many=3, progress=lambda f: bar_.progress(f, text="Downloading from Upstox..."))
+            load_bars.clear()
+            st.success("Done.")
+        except Exception as e:
+            st.error(f"Download failed: {e}")
+    tbl = upstox.contract_table(u)
+    if len(tbl):
+        st.dataframe(tbl, hide_index=True, width="stretch")
+        try:
+            sb = upstox.stitch(u)
+            st.caption(f"Continuous series: {len(sb):,} bars of 15m from {sb.index[0]:%Y-%m-%d} to {sb.index[-1]:%Y-%m-%d %H:%M} UTC "
+                       f"({(sb.index[-1] - sb.index[0]).days} days). Older contracts are scaled at each roll so there is no "
+                       "fake jump (recent prices are the real quotes). Choose 'MCX ... via Upstox' under Data in the "
+                       "Multi-timeframe tab, or as the Live market.")
+            fig = go.Figure(go.Scatter(x=sb.index, y=sb["Close"], line=dict(color=BLUE, width=1.2), name="Close"))
+            chart(fig, 260, title=f"MCX {u}, continuous (Rs per 10 g)", yaxis_title="Rs", showlegend=False)
+        except Exception as e:
+            st.warning(str(e))
+
+
+# ---------------------------------------------------------
+# Tab 8: live paper trading (Binance, MT5 or Upstox feed)
 # ---------------------------------------------------------
 with tab_live:
     st.caption("Paper trading on the live Binance gold feed. Nothing is sent to the exchange. The session is the same backtest "
@@ -1170,16 +1917,23 @@ with tab_live:
         a, b = st.columns(2)
         pick = a.selectbox("Strategy", [CURRENT] + live.list_strategies(), key="live_pick",
                            help="Save strategies in the Multi-timeframe tab (or below).")
-        sym = b.selectbox("Live market", mt5_markets() + list(binance.MARKETS), format_func=market_label, key="live_symbol",
+        sym = b.selectbox("Live market", mt5_markets() + upstox_markets() + list(binance.MARKETS), format_func=market_label, key="live_symbol",
                           help="XAUUSD from MetaTrader 5 needs the terminal running on this PC (connect in the MT5 tab). "
                                "Binance works anywhere except US servers.")
+        if upstox.is_upstox(sym):
+            st.info("This tab runs the multi-timeframe (15m) version of the strategy. To trade the daily strategy you "
+                    "backtested on Gold MCX, use 'Live paper trading on real MCX prices' in the Gold MCX tab.")
+        if upstox.is_upstox(sym) and not upstox.configured():
+            st.warning("No Upstox token. Add UPSTOX_ACCESS_TOKEN in the .env file (MCX (Upstox) tab).")
         if mt5.is_mt5(sym) and not mt5.STATE["connected"]:
             st.warning("MT5 is not connected. Connect in the MT5 tab first, or the session will have no price.")
         p_sel = params if pick == CURRENT else live.load_strategy(pick)
         c1, c2 = st.columns(2)
-        lcap = c1.number_input("Paper capital (USD)" if mt5.is_mt5(sym) else "Paper capital (USDT)", 100, 10_000_000, 10_000, step=1_000, key="live_cap")
+        cur_ = "INR" if upstox.is_upstox(sym) else "USD" if mt5.is_mt5(sym) else "USDT"
+        lcap = c1.number_input(f"Paper capital ({cur_})", 100, 1_000_000_000, 1_000_000 if cur_ == "INR" else 10_000,
+                               step=1_000, key=f"live_cap_{cur_}")
         presets = list(COST_PRESETS)
-        default = ("XAUUSD CFD, spread only" if mt5.is_mt5(sym) else
+        default = ("MCX gold, Upstox data (INR per 10 g)" if upstox.is_upstox(sym) else "XAUUSD CFD, spread only" if mt5.is_mt5(sym) else
                    "Binance PAXGUSDT spot (0.1% fee)" if sym == "PAXGUSDT" else "Binance XAUUSDT perpetual (0.05% taker)")
         lpreset = c2.selectbox("Charges", presets, index=presets.index(default), key=f"live_preset_{sym}")
         factors_on = ", ".join(FACTORS[k]["label"] for k in FACTORS if p_sel[f"inc_{k}"] and p_sel[f"w_{k}"] > 0) or "none"
@@ -1226,7 +1980,8 @@ with tab_live:
             stt = stream.status()
             if not stt["connected"]:
                 st.warning(f"Tick feed not connected ({stt['error'] or 'connecting...'}). The REST price is used instead. "
-                           f"Reconnect attempts: {stt['reconnects']}. " + ("Check MT5 is connected and the market is open."
+                           f"Reconnect attempts: {stt['reconnects']}. " + ("MCX trades 9:00 to 23:30 IST on weekdays; check the Upstox token."
+                                                                          if upstox.is_upstox(sess["symbol"]) else "Check MT5 is connected and the market is open."
                                                                           if mt5.is_mt5(sess["symbol"]) else "Binance blocks US-hosted servers (HTTP 451)."))
                 return
             fb = stream.forming()

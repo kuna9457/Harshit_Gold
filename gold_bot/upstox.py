@@ -1,0 +1,676 @@
+"""MCX gold from Upstox: 15m history (stitched across futures contracts), live quotes, and the OAuth login helper.
+
+Keys live in the .env file in the project folder (see .env.example), or in the host's environment variables:
+  UPSTOX_ACCESS_TOKEN   the token used for every data call. Easiest: the Analytics Token (read-only, valid 1 year),
+                        from Upstox Developer Apps > Analytics > Generate. A normal daily token also works.
+  UPSTOX_API_KEY, UPSTOX_API_SECRET, UPSTOX_REDIRECT_URI
+                        only needed to make a daily token through the login flow (the Login button in the app).
+Live prices come from Upstox's Market Data Feed V3 websocket (pushed, not polled).
+Read-only: nothing here places orders.
+
+Limits that matter (Upstox, Nov 2026):
+- Expired MCX contracts are NOT available from Upstox; only contracts trading today. So the history is as long as the
+  oldest live contract has existed (about a year for GOLD). Each contract downloaded is kept in data/upstox/, so the
+  history grows as you keep using the app: contracts that expire later stay in the cache.
+- 15m candles: from Jan 2022 at most, one month per request.
+Prices are MCX quotes: rupees per 10 grams. Times are converted from IST to UTC like every other source in the app.
+"""
+import gzip
+import io
+import json
+import os
+import threading
+import time
+import uuid
+from collections import deque
+from urllib.parse import quote, urlencode
+
+import pandas as pd
+import requests
+import websocket
+
+from .data import ROOT
+
+PREFIX = "UPX:"
+API = "https://api.upstox.com"
+INSTRUMENTS_URL = "https://assets.upstox.com/market-quote/instruments/exchange/MCX.json.gz"
+STORE = ROOT / "data" / "upstox"
+CONTRACTS = STORE / "contracts"
+CONTRACTS.mkdir(parents=True, exist_ok=True)
+ENV_FILE = ROOT / ".env"
+UNDERLYINGS = {  # MCX gold contracts; all quoted in Rs per 10 g except Guinea (8 g) and Petal (1 g)
+    "GOLD": "Gold, 1 kg (monthly every 2 months)",
+    "GOLDM": "Gold Mini, 100 g (monthly)",
+    "GOLDTEN": "Gold Ten, 10 g",
+    "GOLDGUINEA": "Gold Guinea, 8 g (quote per 8 g)",
+    "GOLDPETAL": "Gold Petal, 1 g (quote per 1 g)",
+}
+ROLL_DAYS = 10  # switch to the next contract this many days before expiry (before the tender / delivery period)
+IST = pd.Timedelta(hours=5, minutes=30)
+
+
+# ---------------------------------------------------------------- settings from .env
+def load_env(override=False):
+    """Reads KEY=VALUE lines from .env into the environment (existing variables win unless override)."""
+    if not ENV_FILE.exists():
+        return
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip().strip('"').strip("'")
+        if v and (override or not os.environ.get(k)):
+            os.environ[k] = v
+
+
+load_env()
+
+
+on_event = None  # journal.py sets this: on_event(event, level, **info) records feed and login activity
+
+
+def _event(event, level="info", **info):
+    try:
+        if on_event is not None:
+            on_event(event, level, **info)
+    except Exception:
+        pass
+
+
+def token():
+    return os.environ.get("UPSTOX_ACCESS_TOKEN", "").strip()
+
+
+def configured():
+    return bool(token())
+
+
+def is_upstox(symbol):
+    return str(symbol).startswith(PREFIX)
+
+
+def name_of(symbol):
+    return symbol[len(PREFIX):] if is_upstox(symbol) else symbol
+
+
+def save_token(tok):
+    """Writes the token into .env (keeps the other lines) and uses it straight away."""
+    lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    lines = [l for l in lines if not l.strip().startswith("UPSTOX_ACCESS_TOKEN=")] + [f"UPSTOX_ACCESS_TOKEN={tok}"]
+    ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.environ["UPSTOX_ACCESS_TOKEN"] = tok
+    _event("new Upstox token saved")
+
+
+# ---------------------------------------------------------------- login flow (daily token), optional
+def login_url():
+    key, redirect = os.environ.get("UPSTOX_API_KEY", ""), os.environ.get("UPSTOX_REDIRECT_URI", "")
+    if not key or not redirect:
+        return None
+    return f"{API}/v2/login/authorization/dialog?" + urlencode(dict(response_type="code", client_id=key, redirect_uri=redirect))
+
+
+def exchange_code(code):
+    """The ?code=... from the redirect after login -> access token (valid until about 3:30 am the next day)."""
+    r = requests.post(f"{API}/v2/login/authorization/token", timeout=30,
+                      headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+                      data=dict(code=code.strip(), client_id=os.environ.get("UPSTOX_API_KEY", ""),
+                                client_secret=os.environ.get("UPSTOX_API_SECRET", ""),
+                                redirect_uri=os.environ.get("UPSTOX_REDIRECT_URI", ""), grant_type="authorization_code"))
+    d = r.json()
+    if r.status_code != 200 or "access_token" not in d:
+        raise RuntimeError(f"Upstox login failed ({r.status_code}): {_err(d)}")
+    save_token(d["access_token"])
+    return d
+
+
+# ---------------------------------------------------------------- HTTP
+def _err(d):
+    try:
+        e = d.get("errors") or []
+        return "; ".join(f"{x.get('errorCode')}: {x.get('message')}" for x in e) or str(d)[:200]
+    except Exception:
+        return str(d)[:200]
+
+
+def _get(path, params=None, tries=3):
+    if not token():
+        raise RuntimeError("No Upstox token. Put UPSTOX_ACCESS_TOKEN in the .env file (see .env.example).")
+    for k in range(tries):
+        r = requests.get(API + path, params=params, timeout=30,
+                         headers={"Accept": "application/json", "Authorization": f"Bearer {token()}"})
+        if r.status_code == 429:
+            time.sleep(1 + k)
+            continue
+        if r.status_code == 401:
+            raise RuntimeError("Upstox says the token is invalid or expired (401). Make a new one and put it in .env.")
+        d = r.json()
+        if r.status_code != 200:
+            raise RuntimeError(f"Upstox error {r.status_code}: {_err(d)}")
+        return d
+    raise RuntimeError("Upstox rate limit; try again in a minute.")
+
+
+def check():
+    """Quick test of the token: returns the user profile name, or raises."""
+    d = _get("/v2/user/profile")["data"]
+    return d.get("user_name") or d.get("email") or "ok"
+
+
+# ---------------------------------------------------------------- instruments
+def contracts(underlying="GOLD", refresh=False):
+    """Live MCX futures for one gold product, nearest expiry first (from Upstox's daily instrument file, no login needed)."""
+    path = STORE / "MCX_instruments.json"
+    if refresh or not path.exists() or time.time() - path.stat().st_mtime > 12 * 3600:
+        r = requests.get(INSTRUMENTS_URL, timeout=60)
+        r.raise_for_status()
+        rows = json.load(io.TextIOWrapper(gzip.GzipFile(fileobj=io.BytesIO(r.content)), encoding="utf-8"))
+        keep = [x for x in rows if x.get("instrument_type") == "FUT" and x.get("segment") == "MCX_FO"
+                and str(x.get("underlying_symbol", "")).upper() in UNDERLYINGS]
+        path.write_text(json.dumps(keep))
+    rows = [x for x in json.loads(path.read_text()) if str(x.get("underlying_symbol", "")).upper() == underlying]
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    df["expiry"] = pd.to_datetime(df["expiry"], unit="ms")
+    return df.sort_values("expiry").reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- candles
+def _parse(candles):
+    if not candles:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume", "OI"])
+    df = pd.DataFrame(candles, columns=["time", "Open", "High", "Low", "Close", "Volume", "OI"])
+    t = pd.to_datetime(df["time"], utc=True).dt.tz_localize(None)  # +05:30 stamps -> UTC
+    df = df.drop(columns="time").astype(float)
+    df.index = pd.DatetimeIndex(t)
+    return df.sort_index()
+
+
+def candles(key, start, end):
+    """15m candles for one instrument between two dates (inclusive), in one-month requests."""
+    out, cur = [], pd.Timestamp(end).normalize()
+    start = pd.Timestamp(start).normalize()
+    empty_run = 0
+    while cur >= start:
+        # Upstox allows at most one calendar month per request (30 days across February is rejected)
+        frm = max(start, cur - pd.DateOffset(months=1) + pd.Timedelta(days=1))
+        d = _get(f"/v3/historical-candle/{quote(key, safe='')}/minutes/15/{cur:%Y-%m-%d}/{frm:%Y-%m-%d}")
+        part = _parse(d.get("data", {}).get("candles"))
+        if part.empty:
+            empty_run += 1
+            if empty_run >= 2:  # two empty months in a row: the contract had not started trading yet
+                break
+        else:
+            empty_run = 0
+            out.append(part)
+        cur = frm - pd.Timedelta(days=1)
+    return pd.concat(out).sort_index() if out else _parse([])
+
+
+def intraday(key):
+    """Today's 15m candles (the historical endpoint stops at yesterday)."""
+    d = _get(f"/v3/historical-candle/intraday/{quote(key, safe='')}/minutes/15")
+    return _parse(d.get("data", {}).get("candles"))
+
+
+def _closed(df):
+    return df[df.index + pd.Timedelta(minutes=15) <= pd.Timestamp.now(tz="UTC").tz_localize(None)]
+
+
+def _contract_file(row):
+    return CONTRACTS / f"{row['trading_symbol'].replace(' ', '_')}.csv"
+
+
+def update_contracts(underlying="GOLD", how_many=3, progress=None):
+    """Downloads / tops up the nearest `how_many` live contracts into data/upstox/contracts/."""
+    cs = contracts(underlying)
+    if cs.empty:
+        raise RuntimeError(f"No live MCX futures found for {underlying}.")
+    cs = cs.head(how_many)
+    today = pd.Timestamp.now(tz="UTC").tz_localize(None) + IST
+    for i, row in cs.iterrows():
+        path = _contract_file(row)
+        old = pd.read_csv(path, index_col=0, parse_dates=True) if path.exists() else None
+        start = pd.Timestamp("2022-01-01") if old is None or old.empty else old.index[-1].normalize() - pd.Timedelta(days=1)
+        new = candles(row["instrument_key"], start, today)
+        try:
+            new = pd.concat([new, intraday(row["instrument_key"])])
+        except Exception:
+            pass
+        df = new if old is None else pd.concat([old, new])
+        df = _closed(df[~df.index.duplicated(keep="last")].sort_index())
+        meta = dict(instrument_key=row["instrument_key"], expiry=str(row["expiry"]), lot_size=row.get("lot_size"),
+                    underlying=underlying)
+        df.to_csv(path)
+        (path.with_suffix(".json")).write_text(json.dumps(meta))
+        if progress:
+            progress((i + 1) / len(cs))
+    return cs
+
+
+def _cached(underlying):
+    out = []
+    for f in CONTRACTS.glob("*.json"):
+        m = json.loads(f.read_text())
+        if m.get("underlying") == underlying and f.with_suffix(".csv").exists():
+            out.append((pd.Timestamp(m["expiry"]), f.with_suffix(".csv"), m))
+    return sorted(out, key=lambda x: x[0])
+
+
+def stitch(underlying="GOLD", roll_days=ROLL_DAYS, adjust=True):
+    """One continuous 15m series from the cached contracts.
+
+    At each moment the nearest contract that is still more than `roll_days` from expiry is used. At a roll the older
+    prices are multiplied by (new contract close / old contract close) at the switch, so returns stay true and there is
+    no fake jump (back-adjustment). The most recent contract is never adjusted, so recent prices are the real quotes."""
+    cached = _cached(underlying)
+    if not cached:
+        raise RuntimeError("No MCX history yet. Press 'Download / update' in the MCX (Upstox) tab.")
+    frames = [(exp, pd.read_csv(p, index_col=0, parse_dates=True)) for exp, p, _ in cached]
+    frames = [(e, f) for e, f in frames if not f.empty]
+    pieces, fulls, prev_cut = [], [], None
+    for j, (exp, df) in enumerate(frames):
+        last = j == len(frames) - 1
+        seg = df if last else df[df.index < exp - pd.Timedelta(days=roll_days)]
+        if prev_cut is not None:
+            seg = seg[seg.index >= prev_cut]
+        if len(seg):
+            pieces.append(seg)
+            fulls.append(df)
+            prev_cut = seg.index[-1] + pd.Timedelta(minutes=15)
+    if not pieces:
+        raise RuntimeError("Cached MCX contracts have no usable data.")
+    if adjust:
+        for k in range(len(pieces) - 1, 0, -1):  # newest roll first, so older pieces collect every ratio
+            old, new_full = pieces[k - 1], fulls[k]
+            t = old.index[-1]
+            # both contracts' closes at the same moment; fall back to the new contract's first bar
+            new_px = new_full["Close"].loc[t] if t in new_full.index else pieces[k]["Open"].iloc[0]
+            ratio = new_px / old["Close"].iloc[-1] if old["Close"].iloc[-1] else 1.0
+            for kk in range(k):
+                pieces[kk] = pieces[kk].assign(**{c: pieces[kk][c] * ratio for c in ("Open", "High", "Low", "Close")})
+    out = pd.concat(pieces)
+    out = out[~out.index.duplicated(keep="last")].sort_index()
+    return out[["Open", "High", "Low", "Close", "Volume"]]
+
+
+def contract_table(underlying="GOLD"):
+    rows = []
+    for exp, p, m in _cached(underlying):
+        df = pd.read_csv(p, index_col=0, parse_dates=True)
+        rows.append({"Contract": p.stem.replace("_", " "), "Expiry": exp.date(), "Bars": len(df),
+                     "From (UTC)": df.index[0] if len(df) else None, "To (UTC)": df.index[-1] if len(df) else None})
+    return pd.DataFrame(rows)
+
+
+_MEM = {}
+
+
+def klines(symbol, update=True):
+    """Closed 15m bars for 'UPX:<GOLD|GOLDM|...>', back-adjusted continuous series. Same shape as binance.klines."""
+    u = name_of(symbol)
+    if update and configured():
+        last = _MEM.get(("upd", u), 0)
+        if time.time() - last > 60:  # top up the two nearest contracts at most once a minute
+            try:
+                update_contracts(u, how_many=2)
+            except Exception:
+                if not _cached(u):
+                    raise
+            _MEM[("upd", u)] = time.time()
+    return stitch(u)
+
+
+def front(underlying="GOLD", roll_days=ROLL_DAYS):
+    """The contract the live bot follows right now (same roll rule as the history)."""
+    cs = contracts(underlying)
+    now = pd.Timestamp.now(tz="UTC").tz_localize(None)
+    live = cs[cs["expiry"] - pd.Timedelta(days=roll_days) > now]
+    return (live if len(live) else cs).iloc[0]
+
+
+def quote_now(key):
+    d = _get("/v2/market-quote/quotes", dict(instrument_key=key)).get("data") or {}
+    q = next(iter(d.values()), None)
+    if not q:
+        raise RuntimeError("Upstox returned no quote.")
+    ltp = float(q.get("last_price") or 0)
+    depth = q.get("depth") or {}
+    bid = float((depth.get("buy") or [{}])[0].get("price") or 0) or ltp
+    ask = float((depth.get("sell") or [{}])[0].get("price") or 0) or ltp
+    return dict(price=ltp, bid=bid, ask=ask, volume=float(q.get("volume") or 0),
+                time=pd.Timestamp.now(tz="UTC").tz_localize(None))
+
+
+def margin(underlying, lots, side="BUY"):
+    """Upstox's margin requirement (Rs) for `lots` lots of the front contract, overnight (product D). Read only.
+    For MCX futures Upstox counts quantity in lots."""
+    fr = front(underlying)
+    r = requests.post(API + "/v2/charges/margin", timeout=30,
+                      json={"instruments": [{"instrument_key": fr["instrument_key"], "quantity": int(lots),
+                                             "transaction_type": side, "product": "D"}]},
+                      headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token()}"})
+    d = r.json()
+    if r.status_code != 200:
+        raise RuntimeError(f"Upstox margin error {r.status_code}: {_err(d)}")
+    return float(d["data"]["required_margin"])
+
+
+def live_price(symbol):
+    q = quote_now(front(name_of(symbol))["instrument_key"])
+    return dict(price=(q["bid"] + q["ask"]) / 2 if q["bid"] and q["ask"] else q["price"], bid=q["bid"], ask=q["ask"], time=q["time"])
+
+
+# ---------------------------------------------------------------- live stream: Upstox Market Data Feed V3 (websocket, push)
+WS_URL = "wss://api.upstox.com/v3/feed/market-data-feed"
+BAR_SECONDS = 900
+
+
+class _Feed:
+    """The ONE websocket to Upstox for the whole app. Upstox allows only a small number of market-data connections per
+    account (a second connection is refused with HTTP 403), so every contract is subscribed on this single connection
+    and each message is handed to that contract's UpstoxStream. Reconnects by itself and re-checks the front-month
+    contract every hour (switching the subscription at a roll)."""
+
+    def __init__(self):
+        self.streams = {}  # underlying -> UpstoxStream
+        self.connected, self.reconnects, self.error, self.market_status = False, 0, "", ""
+        self.last_msg = self.exch_ts = self.recv_ts = 0.0
+        self.n_msgs = 0
+        self._ws, self._pb = None, None
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="upstox-feed")
+        self._thread.start()
+        threading.Thread(target=self._roll_watch, daemon=True, name="upstox-feed-roll").start()
+
+    # ---------- subscriptions ----------
+    def _send(self, method, keys):
+        ws = self._ws
+        if ws is not None and self.connected and keys:
+            data = {"instrumentKeys": list(keys)}
+            if method == "sub":
+                data["mode"] = "full"
+            ws.send(json.dumps({"guid": str(uuid.uuid4()), "method": method, "data": data}).encode(),
+                    opcode=websocket.ABNF.OPCODE_BINARY)
+
+    def add(self, stream):
+        with self._lock:
+            self.streams[stream.underlying] = stream
+        stream.resolve()
+        try:
+            self._send("sub", [stream.key])
+        except Exception as e:
+            self.error = f"subscribe: {e}"[:200]
+
+    def remove(self, stream):
+        with self._lock:
+            if self.streams.get(stream.underlying) is stream:
+                del self.streams[stream.underlying]
+        try:
+            self._send("unsub", [stream.key])
+        except Exception:
+            pass
+
+    def _roll_watch(self):
+        while True:
+            time.sleep(3600)
+            for s in list(self.streams.values()):
+                old = s.key
+                if s.resolve() and old != s.key:
+                    try:
+                        self._send("unsub", [old])
+                        self._send("sub", [s.key])
+                    except Exception as e:
+                        self.error = f"roll: {e}"[:200]
+
+    # ---------- connection ----------
+    def _run(self):
+        try:
+            from upstox_client.feeder.proto import MarketDataFeedV3_pb2 as pb
+            self._pb = pb
+        except Exception as e:
+            self.error = f"The Upstox feed decoder is missing (pip install upstox-python-sdk): {e}"
+            return
+        while True:
+            try:
+                if not token():
+                    raise RuntimeError("No Upstox token in .env")
+                for s in list(self.streams.values()):
+                    s.resolve()
+                self._ws = websocket.WebSocketApp(WS_URL, header={"Authorization": f"Bearer {token()}"},
+                                                  on_open=self._on_open, on_message=self._on_message,
+                                                  on_error=self._on_error, on_close=self._on_close)
+                self._ws.run_forever(ping_interval=20, ping_timeout=10)
+            except Exception as e:
+                self.error = f"{type(e).__name__}: {e}"[:200]
+            self.connected = False
+            self.reconnects += 1
+            _event("feed disconnected", "warning", error=self.error, reconnects=self.reconnects)
+            refused = "403" in self.error
+            if refused:
+                self.error = ("Upstox refused the connection (403). Another program is already using this account's "
+                              "market-data websocket (a second copy of this app, a notebook, another Upstox tool). Close it; "
+                              "this app retries every 30 seconds.")
+            time.sleep(30 if refused else min(30, 1 + self.reconnects))
+
+    def _on_open(self, ws):
+        self.connected, self.error = True, ""
+        _event("feed connected", reconnects=self.reconnects)
+        self._send("sub", [s.key for s in list(self.streams.values()) if s.key])
+
+    def _on_close(self, ws, *a):
+        self.connected = False
+
+    def _on_error(self, ws, err):
+        self.error = str(err)[:300]
+
+    def _on_message(self, ws, raw):
+        now = time.time()
+        try:
+            r = self._pb.FeedResponse.FromString(raw)
+        except Exception as e:
+            self.error = f"decode: {e}"[:200]
+            return
+        self.last_msg, self.recv_ts, self.n_msgs = now, now, self.n_msgs + 1
+        if r.currentTs:
+            self.exch_ts = r.currentTs / 1000
+        if r.HasField("marketInfo"):
+            st_ = dict(r.marketInfo.segmentStatus).get("MCX_FO")
+            if st_ is not None:
+                self.market_status = self._pb.MarketStatus.Name(st_)
+        by_key = {s.key: s for s in list(self.streams.values())}
+        for key, f in r.feeds.items():
+            s = by_key.get(key)
+            if s is not None:
+                s._apply(f, now)
+
+
+_FEED = {}
+_FEED_LOCK = threading.Lock()
+
+
+def feed_connection():
+    with _FEED_LOCK:
+        if "f" not in _FEED or not _FEED["f"]._thread.is_alive():
+            _FEED["f"] = _Feed()
+        return _FEED["f"]
+
+
+class UpstoxStream:
+    """One MCX gold contract on the shared Upstox websocket (Market Data Feed V3). Upstox pushes a message the moment the
+    last trade, the best bid / ask or the day's OHLC changes; nothing is polled. Messages are protobuf (decoded with the
+    schema shipped in the official upstox-python-sdk). Same read interface as ticks.TickStream, plus:
+      day        the exchange's own open / high / low / close / volume for today (from the '1d' bar in the feed)
+      ltt        exchange time of the last trade (seconds), so trade_age() is how old the last trade is
+      latency()  seconds between Upstox stamping a message and it arriving here
+      add_listener(fn)  fn(stream) is called on every message for this contract (the Gold MCX trader acts on these)
+    Follows the front-month contract (same roll rule as the history). Read only."""
+
+    def __init__(self, symbol):
+        self.symbol, self.underlying = symbol, name_of(symbol)
+        self.trades = deque(maxlen=5000)   # (exchange time, price, lots, "buy"/"sell"/"" by where it printed vs the quote)
+        self.quotes = deque(maxlen=40000)  # (arrival time, bid, ask) when the quote changed
+        self.ltps = deque(maxlen=40000)    # (arrival time, last traded price) on every message
+        self.bid = self.ask = self.last = self.last_qty = float("nan")
+        self.last_side, self.last_msg, self.ltt = "", 0.0, 0.0
+        self.day, self.contract, self.key, self.lot_size = None, "", None, 1.0
+        self.n_msgs = self.n_trades = self.n_quotes = 0
+        self.started, self.own_error, self.record = time.time(), "", False
+        self.listeners = []
+        self._bar = None
+        self._lock = threading.Lock()
+        self.feed = feed_connection()
+        self._thread = self.feed._thread  # ticks.get_stream checks this is alive
+        self.feed.add(self)
+
+    def resolve(self):
+        """Look up the front-month contract (cached instrument list). Returns True when it worked."""
+        try:
+            fr = front(self.underlying)
+            self.key, self.contract = fr["instrument_key"], fr["trading_symbol"]
+            self.lot_size = float(fr.get("lot_size") or 1) or 1.0  # the feed's trade quantity is in these units
+            return True
+        except Exception as e:
+            self.own_error = f"contract lookup: {e}"[:200]
+            return False
+
+    # connection state lives on the shared feed
+    connected = property(lambda self: self.feed.connected)
+    reconnects = property(lambda self: self.feed.reconnects)
+    market_status = property(lambda self: self.feed.market_status)
+    exch_ts = property(lambda self: self.feed.exch_ts)
+    recv_ts = property(lambda self: self.feed.recv_ts)
+    error = property(lambda self: self.feed.error or self.own_error)
+
+    def stop(self):
+        self.feed.remove(self)
+
+    def add_listener(self, fn):
+        if fn not in self.listeners:
+            self.listeners.append(fn)
+
+    def remove_listener(self, fn):
+        if fn in self.listeners:
+            self.listeners.remove(fn)
+
+    # ---------- messages (called by the shared feed) ----------
+    def _apply(self, f, now):
+        try:
+            self.last_msg, self.n_msgs = now, self.n_msgs + 1
+            ff = f.fullFeed.marketFF
+            lt = ff.ltpc if f.HasField("fullFeed") else f.ltpc
+            qs = ff.marketLevel.bidAskQuote
+            bid = qs[0].bidP if len(qs) and qs[0].bidP else float("nan")
+            ask = qs[0].askP if len(qs) and qs[0].askP else float("nan")
+            if (bid, ask) != (self.bid, self.ask) and bid == bid:
+                self.bid, self.ask = bid, ask
+                self.quotes.append((now, bid, ask))
+                self.n_quotes += 1
+            if lt.ltp and (lt.ltt / 1000 != self.ltt or lt.ltp != self.last):
+                new_trade = lt.ltt / 1000 != self.ltt
+                self.last, self.last_qty, self.ltt = float(lt.ltp), float(lt.ltq) / self.lot_size, lt.ltt / 1000
+                if new_trade:
+                    self.last_side = "buy" if lt.ltp >= self.ask else "sell" if lt.ltp <= self.bid else ""
+                    self.trades.append((self.ltt, self.last, self.last_qty, self.last_side))
+                    self.n_trades += 1
+            if self.last == self.last:
+                self.ltps.append((now, self.last))
+            for o in ff.marketOHLC.ohlc:
+                if o.interval == "1d":
+                    self.day = dict(open=o.open, high=o.high, low=o.low, close=o.close, volume=float(o.vol), ts=o.ts / 1000)
+            px = self.mid if self.mid == self.mid else self.last
+            if px == px:
+                self._on_price(now, px)
+        except Exception as e:
+            self.own_error = f"{type(e).__name__}: {e}"[:200]
+            return
+        for fn in list(self.listeners):
+            try:
+                fn(self)
+            except Exception as e:
+                self.own_error = f"listener: {type(e).__name__}: {e}"[:200]
+
+    def _on_price(self, t, price):
+        start = int(t // BAR_SECONDS * BAR_SECONDS)
+        with self._lock:
+            b = self._bar
+            if b is None or b["start"] != start:
+                b = dict(start=start, open=price, high=price, low=price, close=price, volume=0.0)
+                threading.Thread(target=self._seed, args=(start, self.key), daemon=True).start()
+            b["high"], b["low"], b["close"] = max(b["high"], price), min(b["low"], price), price
+            self._bar = b
+
+    def _seed(self, start, key):
+        """The true open / high / low of a 15m bar the feed joined mid-way (REST, off the websocket thread)."""
+        try:
+            bars = intraday(key)
+            ts = pd.Timestamp(start, unit="s")
+            if ts in bars.index:
+                r = bars.loc[ts]
+                with self._lock:
+                    if self._bar and self._bar["start"] == start:
+                        self._bar.update(open=float(r["Open"]), high=max(float(r["High"]), self._bar["high"]),
+                                         low=min(float(r["Low"]), self._bar["low"]), volume=float(r["Volume"]))
+        except Exception:
+            pass
+
+    def forming(self):
+        with self._lock:
+            b = dict(self._bar) if self._bar else None
+        if b is None or b["start"] != int(time.time() // BAR_SECONDS * BAR_SECONDS):
+            return None
+        b["start"] = pd.Timestamp(b["start"], unit="s")
+        return b
+
+    # ---------- read side ----------
+    @property
+    def mid(self):
+        return (self.bid + self.ask) / 2 if self.bid == self.bid and self.ask == self.ask else float("nan")
+
+    def age(self):
+        """Seconds since the last websocket message."""
+        return time.time() - self.last_msg if self.last_msg else float("inf")
+
+    def trade_age(self):
+        """Seconds since the last trade on the exchange."""
+        return time.time() - self.ltt if self.ltt else float("inf")
+
+    def latency(self):
+        """Upstox's message stamp to arrival here, in seconds (includes any clock difference)."""
+        return self.recv_ts - self.exch_ts if self.exch_ts and self.recv_ts else float("nan")
+
+    def fresh(self, within=300):
+        # Upstox only sends when something changes, so a quiet market is not a stale one while the socket is up
+        return self.connected and self.age() < within and self.mid == self.mid
+
+    def rate(self, seconds=10):
+        cut = time.time() - seconds
+        return sum(1 for t, _ in reversed(self.ltps) if t >= cut) / seconds
+
+    def recent_mid(self, seconds=300, max_points=600):
+        cut = time.time() - seconds
+        rows = [(t, (b + a) / 2) for t, b, a in list(self.quotes) if t >= cut]
+        if len(rows) > max_points:
+            rows = rows[::len(rows) // max_points + 1]
+        return pd.DataFrame(rows, columns=["time", "mid"]).assign(time=lambda d: pd.to_datetime(d["time"], unit="s"))
+
+    def recent_ltp(self, seconds=300, max_points=600):
+        cut = time.time() - seconds
+        rows = [(t, p) for t, p in list(self.ltps) if t >= cut]
+        if len(rows) > max_points:
+            rows = rows[::len(rows) // max_points + 1]
+        return pd.DataFrame(rows, columns=["time", "ltp"]).assign(time=lambda d: pd.to_datetime(d["time"], unit="s"))
+
+    def tape(self, n=10):
+        rows = list(self.trades)[-n:][::-1]
+        return pd.DataFrame([(pd.Timestamp(t, unit="s") + IST, p, q, s) for t, p, q, s in rows],
+                            columns=["Time (IST)", "Price", "Lots", "Aggressor"])
+
+    def status(self):
+        return dict(connected=self.connected, age=self.age(), trade_age=self.trade_age(), latency=self.latency(),
+                    reconnects=self.reconnects, quotes=self.n_quotes, trades=self.n_trades, messages=self.n_msgs,
+                    feed_messages=self.feed.n_msgs, contracts_on_feed=len(self.feed.streams),
+                    rate=self.rate(), error=self.error, uptime=time.time() - self.started, contract=self.contract,
+                    market=self.market_status, source="websocket")

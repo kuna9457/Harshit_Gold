@@ -11,3 +11,5 @@ services:
         value: 3.11.9
       - key: MONGODB_URI   # paste your MongoDB Atlas connection string in the Render dashboard; without it settings live on the temporary disk
         sync: false
+      - key: UPSTOX_ACCESS_TOKEN   # Upstox Analytics Token (MCX gold data); set it in the Render dashboard, never in git
+        sync: false

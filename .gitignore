@@ -8,3 +8,10 @@ data/binance/
 data/live/
 data/ticks/
 data/mt5/
+data/upstox/
+.env.*
+!.env.example
+data/mcx/gold_inr_15m_*.csv
+deploy.local.ps1
+*.pem
+*.tmp

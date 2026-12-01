@@ -94,6 +94,11 @@ def _simulate(feat, p, c, capital):
             if p["scale_by_score"]:
                 q *= min(1.0, abs(want_score) / FULL_SIZE_SCORE)
             q *= want_mult
+            lot = p.get("lot_units") or 0  # whole exchange lots only (set by the Gold MCX live session; 0 = any quantity)
+            if lot:
+                q = np.floor(q / lot + 1e-9) * lot
+                if p.get("fixed_lots"):  # Gold MCX live "size by lots": always this many lots (filters can still block a trade)
+                    q = float(p["fixed_lots"]) * lot if want_mult > 0 else 0.0
             if q > 0:
                 qty, entry_px, entry_i, fin_cost = want_dir * q, fpx, i, 0.0
                 entry_mult, entry_reg, entry_hst = want_mult, want_reg, want_hst
