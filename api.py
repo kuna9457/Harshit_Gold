@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import math
 import os
+import re
 import time
 import warnings
 from datetime import date, datetime, timezone
@@ -17,10 +18,10 @@ from datetime import date, datetime, timezone
 import numpy as np
 import pandas as pd
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from gold_bot import journal, mcx_live, store, upstox
+from gold_bot import journal, mcx_live, recorder, store, upstox
 from gold_bot.config import COST_FIELDS, COST_PRESETS, DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS
 
 warnings.filterwarnings("ignore")
@@ -488,6 +489,44 @@ def backtest(body: dict = Body(...)):
                    trades=tr.drop(columns=[c for c in ("regime", "hmm_state", "size_mult") if c in tr]).iloc[::-1]))
 
 
+# ---------------------------------------------------------------- tick data recorder (for later backtests)
+@app.get("/api/ticks", dependencies=[Depends(auth)])
+def tick_status():
+    return js(dict(recorder.status(), days=cached("tickdays", 20, recorder.days), used_mb=cached("tickmb", 20, recorder.database_mb),
+                   storage=store.store.name, contracts=list(mcx_live.LOT_UNITS)))
+
+
+@app.post("/api/ticks/start", dependencies=[Depends(auth), Depends(write_guard)])
+def tick_start(body: dict = Body(...)):
+    names = [u for u in body.get("underlyings") or [] if u in mcx_live.LOT_UNITS]
+    if not names:
+        raise HTTPException(400, "Pick at least one contract")
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token first (Broker page).")
+    limit = min(max(float(body.get("limit_mb") or 300), 10), 100000)
+    if recorder.database_mb() >= limit:
+        raise HTTPException(400, f"The database already uses more than {limit:.0f} MB: raise the limit or free some space")
+    recorder.start(names, limit)
+    _CACHE.pop("tickmb", None)
+    return {"ok": True}
+
+
+@app.post("/api/ticks/stop", dependencies=[Depends(auth), Depends(write_guard)])
+def tick_stop():
+    recorder.stop()
+    _CACHE.pop("tickdays", None)
+    return {"ok": True}
+
+
+@app.get("/api/ticks/download", dependencies=[Depends(auth)])
+def tick_download(day: str, contract: str):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not re.fullmatch(r"[A-Z0-9 ]{3,40}", contract):
+        raise HTTPException(400, "Bad day or contract")
+    name = f"ticks_{contract.replace(' ', '-')}_{day}.csv"
+    return StreamingResponse(recorder.csv_lines(day, contract), media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 # ---------------------------------------------------------------- broker (Upstox token)
 @app.get("/api/broker", dependencies=[Depends(auth)])
 def broker():
@@ -518,6 +557,10 @@ def broker_token(body: dict = Body(...)):
 # ---------------------------------------------------------------- startup: resume a running session
 @app.on_event("startup")
 def resume():
+    try:
+        recorder.ensure()
+    except Exception as e:
+        journal.activity("tick recorder failed to start", "error", error=journal.mask(e)[:300])
     try:
         if mcx_live.get() is not None:
             trader()

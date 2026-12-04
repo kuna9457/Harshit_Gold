@@ -586,6 +586,7 @@ class UpstoxStream:
         except Exception as e:
             self.own_error = f"{type(e).__name__}: {e}"[:200]
             return
+        self.raw = f  # the message itself, for the tick recorder
         for fn in list(self.listeners):
             try:
                 fn(self)
