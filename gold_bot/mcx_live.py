@@ -33,7 +33,7 @@ def _now():
 
 
 # ---------------------------------------------------------------- session
-def start(params, underlying, costs, capital, label, fixed_lots=None):
+def start(params, underlying, costs, capital, label, fixed_lots=None, mode="daily", rules=None):
     """fixed_lots: trade exactly this many lots every time (capital is then only the base for P&L %); None = size from
     capital with the strategy's sizing rule, rounded down to whole lots."""
     p = {k: v for k, v in params.items() if k in DEFAULT_PARAMS}
@@ -42,10 +42,10 @@ def start(params, underlying, costs, capital, label, fixed_lots=None):
     if fixed_lots:
         p["fixed_lots"] = int(fixed_lots)
     s = dict(strategy=label, underlying=underlying, params=p, costs={**costs, "lot_size": float(lot)}, capital=float(capital),
-             started=_now().isoformat(timespec="seconds"), scores={})
+             started=_now().isoformat(timespec="seconds"), scores={}, mode=mode, rules=rules or {})
     store.set_session(s, SESSION)
     journal.activity("session started", session=s["started"], underlying=underlying, strategy=label, capital=float(capital),
-                     params=p, costs=s["costs"])
+                     params=p, costs=s["costs"], mode=mode, rules=s["rules"])
     return s
 
 
@@ -192,6 +192,20 @@ def _atr(d, n):
     return tr.rolling(int(n)).mean()  # same as features.build_features
 
 
+def stamp_scores(sess, sig, now):
+    """Notes each daily score and when it was first seen. Needs no Upstox data, so an expired token cannot make it late."""
+    scores = sess.setdefault("scores", {})
+    fresh = sig["score"].dropna()
+    fresh = fresh[fresh.index >= pd.Timestamp(sess["started"]).normalize() - pd.Timedelta(days=7)]
+    added = False
+    for t, v in fresh.items():
+        k = f"{t:%Y-%m-%d}"
+        if k not in scores:
+            scores[k] = [float(v), now.isoformat(timespec="seconds")]
+            added = True
+    return added
+
+
 # ---------------------------------------------------------------- the snapshot the tab shows
 def snapshot(sess):
     p = {**DEFAULT_PARAMS, **sess["params"], "use_hmm_gate": False}
@@ -204,17 +218,9 @@ def snapshot(sess):
     d, opens = daily_bars(u, stream)
 
     # 1. scores: freeze each one the first time it is seen (from a week before the start on)
-    scores = sess.setdefault("scores", {})
-    fresh = sig["score"].dropna()
-    fresh = fresh[fresh.index >= started.normalize() - pd.Timedelta(days=7)]
-    added = False
-    for t, v in fresh.items():
-        k = f"{t:%Y-%m-%d}"
-        if k not in scores:
-            scores[k] = [float(v), now.isoformat(timespec="seconds")]
-            added = True
-    if added:
+    if stamp_scores(sess, sig, now):
         store.set_session(sess, SESSION)
+    scores = sess["scores"]
     sc = sig["score"].copy()
     seen = pd.Series(pd.NaT, index=sc.index, dtype="datetime64[ns]")
     for k, (v, ts) in scores.items():
@@ -332,11 +338,15 @@ class Trader:
         self._want = None
         self._day = None
         self._macro_seen = None
+        self._live, self._sig_key, self._sig_at, self._pos_at = None, None, 0.0, 0.0
+        if sess.get("mode") == "live":
+            from . import mcx_tick
+            self._live = mcx_tick.Engine(sess)
         self._wake = threading.Event()
         self._stop = False
         self.stream = ticks.get_stream(upstox.PREFIX + self.underlying)
         self.stream.add_listener(self.on_tick)
-        self._thread = threading.Thread(target=self._worker, daemon=True, name=f"mcx-trader-{self.underlying}")
+        self._thread = threading.Thread(target=self._live_worker if self._live else self._worker, daemon=True, name=f"mcx-trader-{self.underlying}")
         self._thread.start()
         self.request("session start", None)
 
@@ -353,6 +363,9 @@ class Trader:
             journal.record("ticks", dict(session=self.started_key, underlying=self.underlying, contract=stream.contract,
                                          exchange_time=pd.Timestamp(stream.ltt, unit="s"), ltp=stream.last, lots=stream.last_qty,
                                          side=stream.last_side, bid=stream.bid, ask=stream.ask))
+        if self._live:  # live mode: wake the worker, which scores the newest price
+            self._wake.set()
+            return
         if px is None:
             return
         snap = self.snap
@@ -390,10 +403,57 @@ class Trader:
             # data clock: keep the daily macro data fresh; a new download means a new daily signal
             try:
                 _, _, info = macro()
+                # a new day makes yesterday's score available without any new download or tick: note it before the
+                # MCX open and recalculate
+                sess = get()
+                if sess and sess["started"] == self.started_key:
+                    gold_usd, raw, _ = macro()
+                    sig = signal_frame(gold_usd, raw, {**DEFAULT_PARAMS, **sess["params"], "use_hmm_gate": False})
+                    if stamp_scores(sess, sig, _now()):
+                        store.set_session(sess, SESSION)
+                        self._safe_recalc("new daily score available", None, _now())
                 if self._macro_seen is not None and info["fetched"] != self._macro_seen:
                     self._safe_recalc("new daily signal data downloaded", None, _now())
             except Exception as e:
                 self.error = f"{type(e).__name__}: {e}"[:200]
+
+    def _live_worker(self):
+        """Live mode: rescore on new ticks (at most once a second; every 5 s when the feed is quiet)."""
+        while not self._stop:
+            self._wake.wait(timeout=5)
+            self._wake.clear()
+            if self._stop:
+                break
+            try:
+                self._live_step()
+                self.error = self._live.save_error or self._live.base_error
+            except Exception as e:
+                self.error = journal.mask(f"{type(e).__name__}: {e}")[:300]
+            if self.error and self.error != self._last_err:
+                journal.activity("error", "error", session=self.started_key, underlying=self.underlying, error=self.error)
+            self._last_err = self.error
+            time.sleep(15 if self.error and self.snap is None else 1)
+
+    def _live_step(self):
+        from . import mcx_tick
+        t0 = time.time()
+        snap, events = self._live.step(self.stream)
+        if snap is None:
+            return
+        sess = self._live.sess
+        self.last_calc_ms, self.recalcs = (time.time() - t0) * 1000, self.recalcs + 1
+        self._macro_seen, self.snap = snap["macro"]["fetched"], snap
+        key = mcx_tick.record(sess, snap, events)
+        now = _now()
+        for kind, t in events:
+            self.last_trigger = f"paper trade {'opened' if kind == 'open' else 'closed'}: {t['side']}"
+            self.last_trigger_at = now
+            self.trigger_log.append((now + upstox.IST, self.last_trigger, t["entry_price" if kind == "open" else "exit_price"]))
+        # the score is recorded when it changes (at most every 10 s), the checklist when a light changes
+        if events or (key != self._sig_key and time.time() - self._sig_at > 10):
+            mcx_tick.log_signal(sess, snap, now)
+            self._sig_key, self._sig_at = key, time.time()
+        self._observe(sess, "paper trade" if events else "light changed", always=bool(events))
 
     def _safe_recalc(self, reason, price, at):
         """A data or storage failure must not end the trader: it is recorded and retried a minute later."""
@@ -421,7 +481,8 @@ class Trader:
                 journal.log_checks(sess, fdf, gdf, verdict, px, reason)
             self._lights = lights
             pos = position_details(snap, sess, px)
-            if pos is not None and self.stream.fresh(120):
+            if pos is not None and self.stream.fresh(120) and (not self._live or time.time() - self._pos_at >= 60):
+                self._pos_at = time.time()
                 journal.log_position(sess, snap, pos, px)
         except Exception as e:
             journal.activity("recorder error", "error", session=self.started_key, error=f"{type(e).__name__}: {e}"[:300])
@@ -451,6 +512,8 @@ class Trader:
 
     def stop(self):
         self._stop = True
+        if self._live:
+            self._live.stop()
         self._wake.set()
         self.stream.remove_listener(self.on_tick)
 
@@ -577,6 +640,9 @@ def _lots_now(p, f, price, equity):
 
 def checklist(snap, sess, price):
     """Every condition the trader checks, each with a light. Returns (factor rows, gate rows, (light, verdict))."""
+    if snap.get("mode") == "live":
+        from . import mcx_tick
+        return mcx_tick.checklist(snap, sess, price)
     if price is None or price != price:  # no live tick: the last bar's price
         price = snap["price"]["price"]
     from .config import FACTORS
@@ -678,6 +744,9 @@ def checklist(snap, sess, price):
 
 def position_details(snap, sess, price):
     """Everything about the open position at the latest tick, or None when flat."""
+    if snap.get("mode") == "live":
+        from . import mcx_tick
+        return mcx_tick.position_details(snap, sess, price)
     if price is None or price != price:  # no live tick: the last bar's price
         price = snap["price"]["price"]
     pos = snap["position"]

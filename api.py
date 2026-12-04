@@ -1,0 +1,544 @@
+"""Web API for the frontend (frontend/). Run:  uvicorn api:app --host 127.0.0.1 --port 8000
+
+This process hosts the Gold MCX live paper trader: it resumes a running session on startup, so a restart or reboot does
+not stop trading. Everything the trader sees and does is recorded by gold_bot/journal.py (MongoDB when MONGODB_URI is set).
+Only ONE process may host the trader (Upstox allows one market-data websocket per account): when this API runs, start the
+Streamlit app with MCX_TRADER_OFF=1.
+Login: set APP_PASSWORD in .env to require one; without it the API is open. Paper only: no order is ever sent.
+"""
+import hashlib
+import hmac
+import math
+import os
+import time
+import warnings
+from datetime import date, datetime, timezone
+
+import numpy as np
+import pandas as pd
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from gold_bot import journal, mcx_live, store, upstox
+from gold_bot.config import COST_FIELDS, COST_PRESETS, DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS
+
+warnings.filterwarnings("ignore")
+VERSION = "1.0"
+app = FastAPI(title="Gold MCX bot", docs_url=None, redoc_url=None)
+# A frontend on another address (e.g. Vercel with VITE_API_URL set) may call the API directly.
+from fastapi.middleware.cors import CORSMiddleware
+app.add_middleware(CORSMiddleware, allow_origin_regex=os.environ.get("CORS_ORIGINS", r"https://[a-z0-9-]+\.vercel\.app|http://localhost:5173"),
+                   allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+_CACHE = {}
+
+
+# ---------------------------------------------------------------- helpers
+def js(v):
+    """JSON-safe copy: NaN / inf -> None, timestamps -> ISO text (UTC unless said otherwise), frames -> list of rows."""
+    if isinstance(v, pd.DataFrame):
+        return [js(r) for r in v.to_dict("records")]
+    if isinstance(v, pd.Series):
+        return js(v.to_dict())
+    if isinstance(v, dict):
+        return {str(k): js(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple, set)):
+        return [js(x) for x in v]
+    if v is None or v is pd.NaT:
+        return None
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, np.datetime64):
+        v = pd.Timestamp(v)
+    if isinstance(v, (pd.Timestamp, datetime)):
+        return None if pd.isna(v) else pd.Timestamp(v).isoformat(timespec="seconds")
+    if isinstance(v, date):
+        return v.isoformat()
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    if isinstance(v, (str, int, float, bool)):
+        return v
+    return str(v)
+
+
+def cached(key, seconds, fn):
+    hit = _CACHE.get(key)
+    if hit and time.time() - hit[0] < seconds:
+        return hit[1]
+    try:
+        val = fn()
+    except Exception as e:
+        val = {"error": journal.mask(f"{e}")[:200]}
+    _CACHE[key] = (time.time(), val)
+    return val
+
+
+def ist_now():
+    return pd.Timestamp.now(tz="UTC").tz_localize(None) + upstox.IST
+
+
+def market_open():
+    n = ist_now()
+    return bool(n.dayofweek < 5 and 9 * 60 <= n.hour * 60 + n.minute < 23 * 60 + 30)
+
+
+# ---------------------------------------------------------------- login (only when APP_PASSWORD is set)
+def _pw():
+    return os.environ.get("APP_PASSWORD", "").strip()
+
+
+def _token():
+    return hmac.new(_pw().encode(), b"gold-mcx-session", hashlib.sha256).hexdigest()
+
+
+def auth(request: Request):
+    if not _pw():
+        return
+    got = request.cookies.get("gold_session") or request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not got or not hmac.compare_digest(got, _token()):
+        raise HTTPException(401, "Please log in")
+
+
+def write_guard(request: Request):
+    """State-changing calls must come from the app (a plain cross-site form cannot set this header)."""
+    if request.headers.get("x-requested-with") != "nexus":
+        raise HTTPException(403, "Refused")
+
+
+@app.post("/api/login")
+def login(request: Request, response: Response, body: dict = Body(...)):
+    if not _pw():
+        return {"ok": True, "token": ""}
+    if not hmac.compare_digest(str(body.get("password", "")), _pw()):
+        time.sleep(1)
+        raise HTTPException(401, "Wrong password")
+    https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie("gold_session", _token(), httponly=True, samesite="lax", secure=https, max_age=30 * 86400)
+    return {"ok": True, "token": _token()}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie("gold_session")
+    return {"ok": True}
+
+
+@app.get("/api/me", dependencies=[Depends(auth)])
+def me():
+    return {"role": "admin", "control": True, "demo": False, "login": bool(_pw())}
+
+
+# ---------------------------------------------------------------- live state
+def trader():
+    sess = mcx_live.get()
+    return (sess, mcx_live.trader(sess)) if sess else (None, None)
+
+
+def token_state():
+    def check():
+        if not upstox.configured():
+            return {"ok": False, "text": "no token"}
+        exp = None
+        try:
+            import base64, json
+            part = upstox.token().split(".")[1]
+            exp = json.loads(base64.urlsafe_b64decode(part + "==")).get("exp")
+        except Exception:
+            pass
+        try:
+            return {"ok": True, "text": "connected", "account": upstox.check(), "expires": exp}
+        except Exception as e:
+            msg = journal.mask(e)
+            if "401" in msg:
+                return {"ok": False, "text": "token expired or invalid", "expires": exp}
+            # Analytics tokens cannot read the profile without a whitelisted static IP, but market data still works
+            return {"ok": True, "text": "connected (profile not readable)", "note": msg[:160], "expires": exp}
+    return cached("token", 60, check)
+
+
+def feed(stream):
+    st = stream.status()
+    return dict(connected=st["connected"], tick_age=None if st["age"] == float("inf") else st["age"],
+                trade_age=None if st["trade_age"] == float("inf") else st["trade_age"],
+                latency_ms=st["latency"] * 1000 if st["latency"] == st["latency"] else None, rate=st["rate"],
+                messages=st["messages"], trades=st["trades"], reconnects=st["reconnects"], contract=st["contract"],
+                market=st["market"], error=st["error"], ltp=stream.last, ltq=stream.last_qty, bid=stream.bid, ask=stream.ask,
+                ltt=pd.Timestamp(stream.ltt, unit="s") if stream.ltt else None, day=stream.day)
+
+
+def money(sess, snap, trd):
+    pos, closed = snap["position"], snap["closed"]
+    lp = mcx_live.last_price(trd.stream)
+    px = lp if lp is not None else snap["price"]["price"]
+    unreal = (1 if pos["side"] == "Long" else -1) * pos["qty"] * (px - pos["entry_price"]) if pos is not None else 0.0
+    realised = float(closed["net_pnl"].sum()) if not closed.empty else 0.0
+    cap = sess["capital"]
+    eq = cap + realised + unreal
+    before = snap["equity"][snap["equity"].index < ist_now().normalize()] if snap["equity"] is not None else []
+    day = eq - (float(before.iloc[-1]) if len(before) else cap)
+    return dict(price=px, capital=cap, realised=realised, unrealised=unreal, total=realised + unreal, today=day, equity=eq,
+                total_pct=(realised + unreal) / cap * 100, closed=len(closed))
+
+
+@app.get("/api/overview", dependencies=[Depends(auth)])
+def overview():
+    sess, trd = trader()
+    out = dict(version=VERSION, market_open=market_open(), now_ist=ist_now(), storage=store.store.name,
+               storage_error=store.error, journal=dict(journal.STATE), token=token_state(), session=None)
+    if sess is None:
+        return js(out)
+    sp = {**DEFAULT_PARAMS, **sess["params"]}
+    out["session"] = dict(strategy=sess["strategy"], underlying=sess["underlying"], started=sess["started"],
+                          mode=sess.get("mode", "daily"), capital=sess["capital"], fixed_lots=sp.get("fixed_lots"), lot_units=sp["lot_units"])
+    out["feed"] = feed(trd.stream)
+    out["trader"] = dict(ticks=trd.ticks, recalcs=trd.recalcs, error=trd.error, last=trd.last_trigger,
+                         last_at=trd.last_trigger_at, calc_ms=trd.last_calc_ms,
+                         log=[dict(time=t, reason=r, price=p) for t, r, p in list(trd.trigger_log)[::-1][:20]])
+    snap = trd.snap
+    if snap is None:
+        out["state"] = "starting"
+        return js(out)
+    out["state"] = "running"
+    out["money"] = money(sess, snap, trd)
+    out["next"] = snap["next"]
+    px = out["money"]["price"]
+    pdt = mcx_live.position_details(snap, sess, px)
+    if pdt is not None:
+        out["position"] = dict({k: v for k, v in pdt.items() if k != "table"}, lots=snap["position"]["lots"],
+                               entry_date=snap["position"]["entry_date"], qty=snap["position"]["qty"],
+                               rows=pdt["table"].values.tolist())
+    m = snap["macro"]
+    out["data"] = dict(last_day=m["last_day"], fetched=m["fetched"], updating=m["updating"], stale=m["stale"], error=m.get("error"))
+    out["late_days"] = [d for d in snap["late_days"] if d >= pd.Timestamp(sess["started"]).normalize()]
+    return js(out)
+
+
+@app.get("/api/live", dependencies=[Depends(auth)])
+def live(seconds: int = 300):
+    """Everything for the Live page: overview + checklist + tape + recent ticks + daily bars."""
+    out = overview()
+    sess, trd = trader()
+    if sess is None or trd.snap is None:
+        return out
+    snap, s = trd.snap, trd.stream
+    fdf, gdf, verdict = mcx_live.checklist(snap, sess, mcx_live.last_price(s))
+    out["checklist"] = js(dict(factors=fdf.rename(columns={"": "light"}), gates=gdf.rename(columns={"": "light"}),
+                               verdict=dict(light=verdict[0], text=verdict[1]), score=float(fdf["Adds to score"].sum())))
+    lt, md = s.recent_ltp(min(seconds, 3600)), s.recent_mid(min(seconds, 3600))
+    out["ticks"] = js(dict(ltp=[[t.isoformat(), p] for t, p in zip(lt["time"] + upstox.IST, lt["ltp"])],
+                           mid=[[t.isoformat(), p] for t, p in zip(md["time"] + upstox.IST, md["mid"])]))
+    out["tape"] = js(s.tape(15).rename(columns={"Time (IST)": "time", "Price": "price", "Lots": "lots", "Aggressor": "side"}))
+    f = snap["feat"]
+    w = f[f.index >= f.index[-1] - pd.Timedelta(days=90)]
+    out["bars"] = js([dict(t=t, o=r.Open, h=r.High, l=r.Low, c=r.Close, s=r.score) for t, r in w.iterrows()])
+    res = snap["res"]
+    tr = res["trades"] if res is not None else pd.DataFrame()
+    out["marks"] = js(tr[["entry_date", "entry_price", "exit_date", "exit_price", "side", "exit_reason"]]) if not tr.empty else []
+    out["stop"], out["target"] = js(snap["stop"]), js(snap["target"])
+    if snap.get("mode") == "live":
+        out["signal"] = js({k: v for k, v in snap["info"].items() if k != "factors"})
+        out["trade_log"] = js((sess.get("live") or {}).get("trades", [])[::-1][:50])
+    return out
+
+
+# ---------------------------------------------------------------- analytics and records
+@app.get("/api/analytics", dependencies=[Depends(auth)])
+def analytics(scope: str = "session"):
+    sess, trd = trader()
+    if scope == "session" and sess is not None and trd.snap is not None:
+        trades = trd.snap["closed"]
+        eq = trd.snap["equity"]
+        equity = [] if eq is None else [[t, v] for t, v in eq.items()]
+    else:
+        scope, equity = "all", []
+        trades = journal.read("trades", 10000)
+        trades = trades[trades["status"] == "closed"] if not trades.empty else trades
+    out = dict(scope=scope, equity=js(equity), stats=None, trades=[], by_reason=[], by_side=[], by_month=[])
+    if trades is None or trades.empty:
+        return out
+    m, t = mcx_live.trade_stats(trades)
+    t["month"] = t["exit_date"].dt.strftime("%Y-%m")
+
+    def group(col):
+        if col not in t:
+            return []
+        g = t.groupby(col)["net_pnl"].agg(trades="size", wins=lambda x: int((x > 0).sum()), net="sum", avg="mean").reset_index()
+        return js(g.rename(columns={col: "key"}))
+
+    keep = [c for c in ("entry_date", "exit_date", "side", "lots", "qty", "entry_price", "exit_price", "bars", "exit_reason",
+                        "gross_pnl", "charges", "net_pnl", "r_multiple", "cumulative", "drawdown", "session") if c in t]
+    out.update(stats=js(m), trades=js(t[keep].iloc[::-1]), by_reason=group("exit_reason"), by_side=group("side"),
+               by_month=group("month"))
+    return out
+
+
+@app.get("/api/records/{kind}", dependencies=[Depends(auth)])
+def records(kind: str, limit: int = 500, session_only: bool = False):
+    if kind not in journal.KINDS:
+        raise HTTPException(404, "Unknown record type")
+    sess = mcx_live.get()
+    df = journal.read(kind, min(max(limit, 1), 10000), sess["started"] if session_only and sess else None)
+    return js(dict(rows=df, counts=cached("counts", 15, journal.counts), storage=store.store.name,
+                   error=journal.STATE["error"]))
+
+
+# ---------------------------------------------------------------- session control
+def _named(name):
+    d = store.load_settings() if name == "__startup__" else store.load_named(name)
+    if not d:
+        raise HTTPException(404, "No such settings")
+    return d
+
+
+@app.get("/api/session/options", dependencies=[Depends(auth)])
+def session_options():
+    names = store.list_named()
+    return js(dict(settings=["__startup__"] + names, underlyings=[dict(key=k, label=upstox.UNDERLYINGS[k], lot_units=v)
+                                                               for k, v in mcx_live.LOT_UNITS.items()],
+                   presets=[k for k in COST_PRESETS if k.startswith("MCX")], default_preset="MCX gold, Upstox data (INR per 10 g)"))
+
+
+@app.get("/api/settings/{name}", dependencies=[Depends(auth)])
+def settings_view(name: str):
+    d = _named(name)
+    p = {**DEFAULT_PARAMS, **{k: v for k, v in (d.get("params") or {}).items() if k in DEFAULT_PARAMS}}
+    fake = dict(params={**p, "lot_units": 1}, underlying="GOLDM", capital=float(d.get("capital") or 0), started="2026-01-01",
+                strategy=name, costs={**COST_PRESETS["MCX gold, Upstox data (INR per 10 g)"], **(d.get("costs") or {})})
+    fac, other, _ = mcx_live.settings_tables(fake)
+    return js(dict(name=name, saved=d.get("saved"), factors=fac.rename(columns={"Used": "used"}), other=other,
+                   summary=dict(entry=p["entry_threshold"], exit=p["exit_threshold"], stop=p["sl_atr_mult"], target=p["tp_rr"],
+                                use_sl=p["use_sl"], use_tp=p["use_tp"], shorts=p["allow_short"], sizing=p["sizing_mode"],
+                                alloc=p["alloc_pct"], risk=p["risk_pct"], lev=p["max_leverage"],
+                                factors=[FACTORS[k]["label"] for k in FACTORS if p[f"inc_{k}"] and p[f"w_{k}"] > 0])))
+
+
+@app.post("/api/session/preview", dependencies=[Depends(auth)])
+def session_preview(body: dict = Body(...)):
+    """Lots or capital at today's price, and Upstox's margin, before starting."""
+    d = _named(body.get("settings", "__startup__"))
+    p = {**DEFAULT_PARAMS, **{k: v for k, v in (d.get("params") or {}).items() if k in DEFAULT_PARAMS}}
+    und = body.get("underlying", "GOLDM")
+    lot = mcx_live.LOT_UNITS[und]
+    try:
+        q = upstox.live_price(upstox.PREFIX + und)
+        contract = upstox.front(und)["trading_symbol"]
+    except Exception as e:
+        return {"error": f"No live MCX quote: {journal.mask(e)[:160]}"}
+    out = dict(price=q["price"], contract=contract, lot_value=q["price"] * lot)
+    if body.get("mode") == "lots":
+        lots = max(int(body.get("lots") or 1), 1)
+        out["capital"], _ = mcx_live.capital_for_lots(p, und, lots, q["price"])
+        out["lots"] = lots
+    else:
+        cap = float(body.get("capital") or 0)
+        units = cap * p["alloc_pct"] / 100 / q["price"] if p["sizing_mode"] == "allocation" else \
+            cap * p["risk_pct"] / 100 / mcx_live.capital_for_lots(p, und, 1, q["price"])[1]
+        units = min(units, cap * p["max_leverage"] / q["price"])
+        out["capital"], out["lots"] = cap, int(units // lot)
+    try:
+        out["margin"] = upstox.margin(und, max(out["lots"], 1))
+    except Exception as e:
+        out["margin_error"] = journal.mask(e)[:160]
+    return js(out)
+
+
+@app.post("/api/session/start", dependencies=[Depends(auth), Depends(write_guard)])
+def session_start(body: dict = Body(...)):
+    if mcx_live.get() is not None:
+        raise HTTPException(409, "A session is already running. Stop it first.")
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token first (Broker page).")
+    name = body.get("settings", "__startup__")
+    d = _named(name)
+    und = body.get("underlying", "GOLDM")
+    if und not in mcx_live.LOT_UNITS:
+        raise HTTPException(400, "Unknown contract")
+    preset = body.get("preset") or "MCX gold, Upstox data (INR per 10 g)"
+    costs = {**COST_PRESETS[preset]}
+    pv = session_preview(dict(body, settings=name))
+    if pv.get("error"):
+        raise HTTPException(400, pv["error"])
+    fixed = int(body.get("lots") or 1) if body.get("mode") == "lots" else None
+    label = "Startup settings" if name == "__startup__" else name
+    kind = "daily" if body.get("signal") == "daily" else "live"
+    rules = {k: max(int(body[k]), 1 if k == "max_entries_per_day" else 0) for k in
+             ("confirm_seconds", "reentry_minutes", "max_entries_per_day") if body.get(k) not in (None, "")}
+    mcx_live.start({**DEFAULT_PARAMS, **(d.get("params") or {})}, und, costs, float(pv["capital"]), label, fixed_lots=fixed,
+                   mode=kind, rules=rules)
+    trader()
+    return {"ok": True}
+
+
+@app.post("/api/session/stop", dependencies=[Depends(auth), Depends(write_guard)])
+def session_stop():
+    mcx_live.stop()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- settings editor and backtest (replaces the Streamlit sidebar)
+MARKETS = {"MCX": "Gold MCX: INR per 10 g (rupee-converted XAUUSD incl. import duty, 2003 on)",
+           "XAUUSD": "XAUUSD: gold in USD per oz (COMEX GC=F daily, 2000 on)"}
+DIR_TEXT = {1: "+1  rising is bullish for gold", -1: "-1  rising is bearish for gold"}
+
+
+def _full(d):
+    """A saved settings document with every field present (defaults fill anything missing)."""
+    d = d or {}
+    p = {**DEFAULT_PARAMS, **{k: v for k, v in (d.get("params") or {}).items() if k in DEFAULT_PARAMS}}
+    pre = d.get("cost_preset") if d.get("cost_preset") in COST_PRESETS else "MCX gold, Upstox data (INR per 10 g)"
+    costs = {**COST_PRESETS[pre], **{k: v for k, v in (d.get("costs") or {}).items() if k in COST_FIELDS}}
+    return dict(params=p, cost_preset=pre, costs=costs, capital=float(d.get("capital") or 1_000_000),
+                rf_pct=float(d.get("rf_pct") if d.get("rf_pct") is not None else 4.0),
+                bt_market=d.get("bt_market") if d.get("bt_market") in MARKETS else "MCX", saved=d.get("saved"))
+
+
+def _clean_doc(body):
+    p = body.get("params") or {}
+    out = {}
+    for k, spec in PARAMS.items():
+        v = p.get(k, DEFAULT_PARAMS[k])
+        try:
+            v = bool(v) if spec["kind"] == "bool" else type(DEFAULT_PARAMS[k])(v)
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"{spec['label']}: not a valid value")
+        if spec["kind"] in ("int", "float") and spec["lo"] is not None and not (spec["lo"] <= v <= spec["hi"]):
+            raise HTTPException(400, f"{spec['label']}: must be between {spec['lo']} and {spec['hi']}")
+        if spec.get("choices") and v not in spec["choices"]:
+            raise HTTPException(400, f"{spec['label']}: not one of the choices")
+        out[k] = v
+    costs = {k: float((body.get("costs") or {}).get(k, 0.0)) for k in COST_FIELDS}
+    pre = body.get("cost_preset") if body.get("cost_preset") in COST_PRESETS else "MCX gold, Upstox data (INR per 10 g)"
+    mk = body.get("bt_market") if body.get("bt_market") in MARKETS else "MCX"
+    return dict(params=out, cost_preset=pre, costs=costs, capital=float(body.get("capital") or 1_000_000),
+                rf_pct=float(body.get("rf_pct") or 0.0), bt_market=mk)
+
+
+@app.get("/api/config", dependencies=[Depends(auth)])
+def config_spec():
+    groups = [dict(name=g, items=[dict(key=k, **{a: s[a] for a in ("label", "kind", "lo", "hi", "step", "choices", "help")},
+                                        default=DEFAULT_PARAMS[k]) for k, s in PARAMS.items() if s["group"] == g]) for g in GROUP_ORDER]
+    return js(dict(groups=groups, costs=[dict(key=k, label=v[0], lo=v[1], hi=v[2], step=v[3]) for k, v in COST_FIELDS.items()],
+                   presets={k: v for k, v in COST_PRESETS.items()}, markets=MARKETS, dir_text=DIR_TEXT))
+
+
+@app.get("/api/settings-doc/{name}", dependencies=[Depends(auth)])
+def settings_doc(name: str):
+    return js(_full(store.load_settings() if name == "__startup__" else _named(name)))
+
+
+@app.put("/api/settings-doc/{name}", dependencies=[Depends(auth), Depends(write_guard)])
+def settings_save(name: str, body: dict = Body(...)):
+    doc = _clean_doc(body)
+    if name == "__startup__":
+        store.save_settings(doc)
+        saved = name
+    else:
+        if not name.strip():
+            raise HTTPException(400, "Give the settings a name")
+        saved = store.save_named(name.strip(), doc)
+    journal.activity("settings saved", name=saved)
+    return {"ok": True, "name": saved}
+
+
+@app.delete("/api/settings-doc/{name}", dependencies=[Depends(auth), Depends(write_guard)])
+def settings_delete(name: str):
+    if name == "__startup__":
+        raise HTTPException(400, "The startup settings cannot be deleted")
+    store.delete_named(name)
+    journal.activity("settings deleted", name=name)
+    return {"ok": True}
+
+
+def _market(mk):
+    g, raw, _ = mcx_live.macro()
+    if mk == "MCX":
+        from gold_bot import mcx
+        return mcx.daily(g, raw["usdinr"])[["Open", "High", "Low", "Close", "Volume"]], raw
+    return g, raw
+
+
+@app.post("/api/backtest", dependencies=[Depends(auth)])
+def backtest(body: dict = Body(...)):
+    """The daily strategy on the chosen market with these settings (the same engine as the live trader)."""
+    from gold_bot import engine
+    doc = _clean_doc(body)
+    gold, raw = _market(doc["bt_market"])
+    start = body.get("start") or str(gold.index[0].date())
+    end = body.get("end") or str(gold.index[-1].date())
+    t0 = time.time()
+    try:
+        res = engine.run_backtest(gold, raw, {**doc["params"], "use_hmm_gate": False}, doc["costs"], doc["capital"], start, end,
+                                  doc["rf_pct"] / 100)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    cur = res["curves"]
+    wk = cur.resample("W").last().dropna(how="all")
+    dd = cur["Strategy (net of charges)"] / cur["Strategy (net of charges)"].cummax() - 1
+    tr = res["trades"]
+    yearly = cur["Strategy (net of charges)"].resample("YE").last()
+    yr = (yearly / yearly.shift(1).fillna(doc["capital"]) - 1) * 100
+    return js(dict(seconds=round(time.time() - t0, 1), first=gold.index[0], last=gold.index[-1], start=start, end=end,
+                   metrics=res["metrics"].reset_index().rename(columns={"index": "metric"}),
+                   extra=res["extra"], curve=[dict(t=t, net=r.iloc[0], gross=r.iloc[1], bh=r.iloc[2]) for t, r in wk.iterrows()],
+                   drawdown=[dict(t=t, v=v * 100) for t, v in dd.resample("W").min().items()],
+                   years=[dict(y=t.year, v=v) for t, v in yr.items()],
+                   trades=tr.drop(columns=[c for c in ("regime", "hmm_state", "size_mult") if c in tr]).iloc[::-1]))
+
+
+# ---------------------------------------------------------------- broker (Upstox token)
+@app.get("/api/broker", dependencies=[Depends(auth)])
+def broker():
+    red = os.environ.get("UPSTOX_REDIRECT_URI", "")
+    return js(dict(configured=upstox.configured(), token=token_state(), login_url=upstox.login_url(), redirect=red,
+                   keys=dict(api_key=bool(os.environ.get("UPSTOX_API_KEY")), api_secret=bool(os.environ.get("UPSTOX_API_SECRET")))))
+
+
+@app.post("/api/broker/token", dependencies=[Depends(auth), Depends(write_guard)])
+def broker_token(body: dict = Body(...)):
+    """Accepts an access / Analytics token, a login code, or the whole redirect address that holds ?code=."""
+    v = str(body.get("value", "")).strip()
+    if "code=" in v:
+        v = v.split("code=", 1)[1].split("&")[0]
+    if v.count(".") == 2 and len(v) > 100:
+        upstox.save_token(v)
+    elif 3 < len(v) < 40:
+        try:
+            upstox.exchange_code(v)
+        except Exception as e:
+            raise HTTPException(400, f"Upstox did not accept the login code: {journal.mask(e)[:200]}. A code works once, for a few minutes.")
+    else:
+        raise HTTPException(400, "That is not an Upstox token (a long text with two dots) or a login code.")
+    _CACHE.pop("token", None)
+    return js(dict(ok=True, token=token_state()))
+
+
+# ---------------------------------------------------------------- startup: resume a running session
+@app.on_event("startup")
+def resume():
+    try:
+        if mcx_live.get() is not None:
+            trader()
+            journal.activity("api started, session resumed")
+        else:
+            journal.activity("api started")
+    except Exception as e:
+        journal.activity("resume failed", "error", error=journal.mask(e)[:300])
+
+
+# ---------------------------------------------------------------- the built frontend (same address as the API)
+DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend", "dist")
+if os.path.isdir(os.path.join(DIST, "assets")):
+    app.mount("/assets", StaticFiles(directory=os.path.join(DIST, "assets")), name="assets")
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def spa(path: str):
+    if path.startswith("api/"):
+        raise HTTPException(404, "Not found")
+    f = os.path.join(DIST, path)
+    if path and os.path.isfile(f) and os.path.realpath(f).startswith(os.path.realpath(DIST)):
+        return FileResponse(f)
+    index = os.path.join(DIST, "index.html")
+    if not os.path.isfile(index):
+        return Response("Frontend not built: cd frontend && npm install && npm run build", media_type="text/plain")
+    return FileResponse(index, headers={"Cache-Control": "no-cache"})

@@ -15,3 +15,5 @@ data/mcx/gold_inr_15m_*.csv
 deploy.local.ps1
 *.pem
 *.tmp
+DEPLOY_MAC.md
+NEW_DEPLOY_MAC.md

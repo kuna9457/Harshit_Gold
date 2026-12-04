@@ -1,5 +1,6 @@
 """Gold (XAUUSD) macro strategy backtester. Run with:  streamlit run app.py"""
 import json
+import os
 
 import numpy as np
 import pandas as pd
@@ -589,6 +590,9 @@ def mcx_live_section():
                 + (f"fixed {sp['fixed_lots']} lot(s) a trade, " if sp.get("fixed_lots") else "lots from capital, ")
                 + f"one lot = {sp['lot_units']} x 10 g. "
                 "The strategy settings were frozen when the session started.")
+    if os.environ.get("MCX_TRADER_OFF"):  # the web API (api.py) hosts the trader: one Upstox websocket per account
+        st.info("This session is run by the web app (api.py). Open the web frontend to see it live; stop it there.")
+        return
     trd = mcx_live.trader(sess)  # runs on the websocket ticks in the server, with or without this page open
     stream = trd.stream
     a, b, c3 = st.columns(3)

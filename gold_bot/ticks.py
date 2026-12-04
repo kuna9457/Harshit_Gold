@@ -168,8 +168,8 @@ class TickStream:
     def rate(self, seconds=10):
         """Quotes and trades per second over the last `seconds`."""
         cut = time.time() - seconds
-        q = sum(1 for t, *_ in reversed(self.quotes) if t >= cut)
-        n = sum(1 for t, *_ in reversed(self.trades) if t >= cut)
+        q = sum(1 for t, *_ in reversed(list(self.quotes)) if t >= cut)
+        n = sum(1 for t, *_ in reversed(list(self.trades)) if t >= cut)
         return (q + n) / seconds
 
     def recent_mid(self, seconds=300, max_points=600):
