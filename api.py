@@ -113,7 +113,7 @@ def login(request: Request, response: Response, body: dict = Body(...)):
         time.sleep(1)
         raise HTTPException(401, "Wrong password")
     https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-    response.set_cookie("gold_session", _token(), httponly=True, samesite="lax", secure=https, max_age=30 * 86400)
+    response.set_cookie("gold_session", _token(), httponly=True, samesite="lax", secure=https, max_age=365 * 86400)
     return {"ok": True, "token": _token()}
 
 
@@ -346,6 +346,9 @@ def session_preview(body: dict = Body(...)):
 def session_start(body: dict = Body(...)):
     if mcx_live.get() is not None:
         raise HTTPException(409, "A session is already running. Stop it first.")
+    if _pw() and not hmac.compare_digest(str(body.get("password", "")).encode(), _pw().encode()):
+        time.sleep(1)
+        raise HTTPException(403, "Wrong password: it is needed to start a new session")
     if not upstox.configured():
         raise HTTPException(400, "Add the Upstox token first (Broker page).")
     name = body.get("settings", "__startup__")
