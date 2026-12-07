@@ -112,7 +112,9 @@ def _band(score):
 
 def pressure(gold, raw, p, extra, market, window=WINDOW, history=250):
     """Macro score = sum(weight x rolling r x z of the day's move) x 50, on -100..+100, plus single and joint betas.
-    Measured on the last day for which gold and every factor have data."""
+    Measured on gold's last finished day. Every input is read as the latest value published by then (a slow input such as
+    the real yield, the Fed rate or a weekly / monthly release is carried forward until its next release), so one late
+    input never holds the whole panel back. A carried input has a move of 0 for the days it did not update."""
     idx = gold.index
     inp = features.factor_inputs(raw, idx, p)
     src = {"real_yield": raw.get("real_yield"), "dxy": raw.get("dxy"), "usdinr": raw.get("usdinr"), **extra}
@@ -125,7 +127,7 @@ def pressure(gold, raw, p, extra, market, window=WINDOW, history=250):
         ends[k] = src[k].index[-1]
     if not moves:
         return None
-    as_of = min([idx[-1], *ends.values()])
+    as_of = idx[-1]
     d = pd.DataFrame({"gold": gold["Close"].pct_change() * 100, **moves}).replace([np.inf, -np.inf], np.nan)
     d = d.loc[:as_of].dropna()
     if len(d) < window * 2:
@@ -154,7 +156,9 @@ def pressure(gold, raw, p, extra, market, window=WINDOW, history=250):
     rows = []
     for i, k in enumerate(keys):
         beta = r[k].iloc[-1] * W["gold"].std() / W[k].std() if W[k].std() > 0 else np.nan
+        carried = max((as_of - ends[k]).days, 0)  # days since this input last published a value
         rows.append(dict(key=k, label=PRESSURE[k][0], unit=PRESSURE[k][3], weight=weights[k] * 100,
+                         data_date=min(ends[k], as_of), carried_days=carried,
                          r=_num(r[k].iloc[-1]), move=_num(last[k]), z=_num(z[k].iloc[-1]), part=_num(parts[k].iloc[-1]),
                          beta=_num(beta), expected=_num(beta * last[k]), joint=_num(b[i + 1])))
     actual = float(last["gold"])
