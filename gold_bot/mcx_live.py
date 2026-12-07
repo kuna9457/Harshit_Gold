@@ -354,6 +354,14 @@ class Trader:
         self._want = (reason, price, _now())
         self._wake.set()
 
+    def close_now(self):
+        """Manual close of the open paper position (live mode). The trader's worker does it on its next step."""
+        if not self._live:
+            return False
+        self._live.request_close()
+        self._wake.set()
+        return True
+
     def on_tick(self, stream):
         """Called by the websocket thread on every message: cheap checks only."""
         self.ticks += 1

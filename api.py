@@ -376,6 +376,25 @@ def session_start(body: dict = Body(...)):
     return {"ok": True}
 
 
+@app.post("/api/position/close", dependencies=[Depends(auth), Depends(write_guard)])
+def position_close():
+    """Close the open paper position by hand, at the latest price."""
+    sess, trd = trader()
+    if sess is None:
+        raise HTTPException(409, "No session is running.")
+    if not trd._live:
+        raise HTTPException(400, "Manual close works in live mode only.")
+    cur = trd._live.sess  # the engine keeps the running session in memory; the stored copy can lag a few seconds
+    if not (cur.get("live") or {}).get("position"):
+        raise HTTPException(409, "There is no open position.")
+    trd.close_now()
+    for _ in range(40):  # the trader closes it on its next step (well under a second)
+        time.sleep(0.25)
+        if not (cur.get("live") or {}).get("position"):
+            return {"ok": True}
+    raise HTTPException(504, "The close request was sent but is not done yet. Check the Trades page.")
+
+
 @app.post("/api/session/stop", dependencies=[Depends(auth), Depends(write_guard)])
 def session_stop():
     mcx_live.stop()

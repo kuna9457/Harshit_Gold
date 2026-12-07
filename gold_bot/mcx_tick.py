@@ -202,6 +202,8 @@ def entry_blocks(sess, p, rules, now, signal_day, atr=None):
         left = rules["reentry_minutes"] * 60 - (now - pd.Timestamp(st["last_exit"])).total_seconds()
         if left > 0:
             out.append(f"waiting {left / 60:.0f} min after the last exit")
+    if st.get("manual_block") == f"{signal_day:%Y-%m-%d}":
+        out.append("closed by hand on this signal: no new entry until the next daily signal")
     n = st["entries"]
     if n.get("day") == f"{today:%Y-%m-%d}" and n.get("count", 0) >= rules["max_entries_per_day"]:
         out.append(f"daily limit of {rules['max_entries_per_day']} entries reached")
@@ -217,10 +219,15 @@ class Engine:
         self.sess = sess  # this engine is the only writer of the running session, so it keeps it in memory
         self.base, self.pending, self.base_error, self.save_error = None, None, "", ""
         self.stopped, self._dirty, self._saved = False, False, 0.0
+        self.manual_close = False
 
     def stop(self):
         with LOCK:  # after this no step can write the session back
             self.stopped = True
+
+    def request_close(self):
+        """Close the open paper position at the next step (right away, whatever the score or the stop say)."""
+        self.manual_close = True
 
     def step(self, stream):
         """Returns (snapshot, events). events: list of ('open' | 'close', trade dict)."""
@@ -254,6 +261,12 @@ class Engine:
             st = sess.setdefault("live", dict(position=None, trades=[], entries={}, last_exit=None, cooldown_until=None))
             before = repr(st)
             pos = st["position"]
+            if self.manual_close:
+                self.manual_close = False
+                if pos is not None:
+                    events.append(("close", close_trade(sess, p, price, bid, ask, "Manual close", now, sc["score"])))
+                    st["manual_block"] = f"{sc['signal_day']:%Y-%m-%d}"  # no new entry on the signal you just overruled
+                    self.pending, pos = None, None
             if pos is not None and trading:
                 sgn = 1 if pos["side"] == "Long" else -1
                 pos["best"] = max(pos["best"], price) if sgn > 0 else min(pos["best"], price)
