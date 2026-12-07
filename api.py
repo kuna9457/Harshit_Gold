@@ -21,8 +21,8 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from gold_bot import journal, mcx_live, recorder, store, upstox
-from gold_bot.config import COST_FIELDS, COST_PRESETS, DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS
+from gold_bot import journal, macro, mcx_live, recorder, store, upstox
+from gold_bot.config import CATEGORY_ORDER, COST_FIELDS, COST_PRESETS, DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS
 
 warnings.filterwarnings("ignore")
 VERSION = "1.0"
@@ -285,7 +285,10 @@ def records(kind: str, limit: int = 500, session_only: bool = False):
 
 # ---------------------------------------------------------------- session control
 def _named(name):
-    d = store.load_settings() if name == "__startup__" else store.load_named(name)
+    try:
+        d = store.load_settings() if name == "__startup__" else store.load_named(name)
+    except FileNotFoundError:
+        d = None
     if not d:
         raise HTTPException(404, "No such settings")
     return d
@@ -487,6 +490,53 @@ def backtest(body: dict = Body(...)):
                    drawdown=[dict(t=t, v=v * 100) for t, v in dd.resample("W").min().items()],
                    years=[dict(y=t.year, v=v) for t, v in yr.items()],
                    trades=tr.drop(columns=[c for c in ("regime", "hmm_state", "size_mult") if c in tr]).iloc[::-1]))
+
+
+# ---------------------------------------------------------------- macro and correlation view (information only)
+@app.get("/api/macro", dependencies=[Depends(auth)])
+def macro_view(settings: str = "__startup__", market: str = "MCX", basis: str = "change", horizon: int = 1,
+               years: int = 5, window: int = 60):
+    if market not in MARKETS or basis not in ("change", "level") or horizon not in (1, 5, 21) or window not in (60, 120, 252):
+        raise HTTPException(400, "Unknown option")
+    if settings == "__running__":
+        sess = mcx_live.get()
+        if not sess:
+            raise HTTPException(404, "No session is running")
+        p = {**DEFAULT_PARAMS, **{k: v for k, v in sess["params"].items() if k in DEFAULT_PARAMS}}
+    else:
+        p = _full(store.load_settings() if settings == "__startup__" else _named(settings))["params"]
+
+    def build():
+        gold, raw = _market(market)
+        today = pd.Timestamp(datetime.now(timezone.utc).date())
+        gold = gold[gold.index < today]  # finished days only
+        _, _, info = mcx_live.macro()
+        status = mcx_live._DATA.get("status", {})
+        start = gold.index[0] if years <= 0 else max(gold.index[0], gold.index[-1] - pd.DateOffset(years=years))
+        start, end = str(start.date()), str(gold.index[-1].date())
+        factors, day, score = macro.factor_table(gold, raw, p)
+        corr, rolling = macro.correlation(gold, raw, p, start, end, basis, horizon, window)
+        extra, errors = macro.extra_series()
+        return dict(start=start, end=end, day=day, score=score, updating=info["updating"], categories=CATEGORY_ORDER,
+                    inputs=macro.inputs_table(raw, status), factors=factors, correlation=corr, rolling=rolling,
+                    pressure=macro.pressure(gold, raw, p, extra, market), extra_errors=errors,
+                    entry=p["entry_threshold"])
+
+    key = "macro|" + "|".join(map(str, (market, basis, horizon, years, window, sorted(p.items()))))
+    out = cached(key, 120, build)
+    if "error" in out:
+        _CACHE.pop(key, None)
+        raise HTTPException(500, out["error"])
+    return js(out)
+
+
+@app.get("/api/macro/input", dependencies=[Depends(auth)])
+def macro_input(key: str, market: str = "MCX", years: int = 5, flow_window: int = 20):
+    gold, raw = _market(market if market in MARKETS else "MCX")
+    if key not in raw and key != "gold":
+        raise HTTPException(404, "That input is not loaded")
+    start = gold.index[0] if years <= 0 else gold.index[-1] - pd.DateOffset(years=years)
+    return js(macro.input_history(gold, raw, {"flow_window": max(2, min(flow_window, 250))}, key, str(start.date())))
 
 
 # ---------------------------------------------------------------- tick data recorder (for later backtests)
