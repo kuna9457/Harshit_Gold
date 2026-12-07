@@ -143,10 +143,10 @@ def open_trade(sess, p, side, price, bid, ask, atr, sc, now):
     q = size(sess, p, fill, atr)
     if q <= 0:
         return None
-    dist = p["sl_atr_mult"] * atr
+    dist, tp_dist, _ = features.risk_distances(p, atr)
     pos = dict(side="Long" if side > 0 else "Short", qty=q, lots=q / p["lot_units"], entry_time=now.isoformat(timespec="seconds"),
                entry_price=fill, trigger_price=float(price), bid=_f(bid), ask=_f(ask), atr=float(atr),
-               stop=fill - side * dist if p["use_sl"] else None, target=fill + side * dist * p["tp_rr"] if p["use_tp"] else None,
+               stop=fill - side * dist if p["use_sl"] else None, target=fill + side * tp_dist if p["use_tp"] else None,
                risk=q * dist, entry_cost=_charges(sess["costs"], fill, q, side), entry_score=sc["score"],
                signal_day=f"{sc['signal_day']:%Y-%m-%d}", factors=sc["factors"], atr_expanding=sc["atr_expanding"],
                vol_expanding=sc["vol_expanding"], best=float(price), worst=float(price))
@@ -188,9 +188,13 @@ def close_trade(sess, p, price, bid, ask, reason, now, score):
     return t
 
 
-def entry_blocks(sess, p, rules, now, signal_day):
+def entry_blocks(sess, p, rules, now, signal_day, atr=None):
     """Reasons why a qualifying signal must not be punched right now."""
     st, out = sess["live"], []
+    if atr is not None:
+        sl, _, ok = features.risk_distances(p, atr)
+        if not ok:
+            out.append(f"stop loss {sl:,.0f} points is wider than the max {p['max_sl_points']:,.0f} points: signal skipped")
     today = (now + upstox.IST).normalize()
     if st.get("cooldown_until") and today <= pd.Timestamp(st["cooldown_until"]):
         out.append(f"cooldown after a stop / target until {pd.Timestamp(st['cooldown_until']):%d %b}")
@@ -266,7 +270,7 @@ class Engine:
                     events.append(("close", close_trade(sess, p, price, bid, ask, reason, now, s)))
                     self.pending = None
             elif pos is None and trading and side:
-                blocks = entry_blocks(sess, p, rules, now, sc["signal_day"])
+                blocks = entry_blocks(sess, p, rules, now, sc["signal_day"], atr)
                 if blocks:
                     self.pending = None
                 elif self._held(("entry", side), rules["confirm_seconds"]):
@@ -464,7 +468,7 @@ def position_details(snap, sess, price):
         ("Why", pos["why"]), ("Last traded price", f"Rs {price:,.2f}"),
         ("Unrealised P&L", f"Rs {pnl:+,.0f} = {r_(pnl):+.2f} R"),
         ("Stop loss", "off" if not stop else f"Rs {stop:,.0f} = entry {'-' if sgn > 0 else '+'} {p['sl_atr_mult']} x ATR {pos['atr']:,.0f}"),
-        ("Take profit", "off" if not target else f"Rs {target:,.0f} = {p['tp_rr']} x the stop distance"),
+        ("Take profit", "off" if not target else f"Rs {target:,.0f} = {p['tp_rr']} x the stop distance" + (f", capped at {p['max_tp_points']:,.0f} points" if p.get("max_tp_points") else "")),
         ("Risk at entry (1 R)", f"Rs {risk:,.0f}"), ("Entry charges", f"Rs {pos['entry_cost']:,.0f}"),
         ("Best / worst price", f"Rs {pos['best']:,.0f} / Rs {pos['worst']:,.0f}"),
     ]

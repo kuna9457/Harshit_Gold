@@ -161,6 +161,18 @@ def build_features(gold, raw, p):
     return add_volume(add_regime(df, p), raw, p)
 
 
+def risk_distances(p, atr):
+    """(stop distance, target distance, allowed) in price points for one entry.
+    The stop is N x ATR. The trade is not allowed when that is wider than `max_sl_points` (0 = no limit).
+    The target is `tp_rr` x the stop, but never further than `max_tp_points` (0 = no limit)."""
+    sl = p["sl_atr_mult"] * atr
+    tp = sl * p["tp_rr"]
+    if p.get("max_tp_points"):
+        tp = min(tp, float(p["max_tp_points"]))
+    ok = not (p.get("max_sl_points") and sl > float(p["max_sl_points"]))
+    return sl, tp, ok
+
+
 def weight(p, key):
     """Score a factor counts with: its 0-10 score, or 0 when it is unticked in 'Include in backtest'."""
     return float(p[f"w_{key}"]) if p.get(f"inc_{key}", True) else 0.0

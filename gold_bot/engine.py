@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from .config import COST_PRESETS, DEFAULT_PARAMS, FACTORS
-from .features import add_hmm, build_features, regime_gate
+from .features import add_hmm, build_features, regime_gate, risk_distances
 
 ZERO_COSTS = COST_PRESETS["No charges (gross)"]
 FULL_SIZE_SCORE = 0.5  # with scale_by_score on, a |score| of this or more trades full quantity
@@ -87,13 +87,15 @@ def _simulate(feat, p, c, capital):
         if want_exit and qty != 0:
             close(i, O[i], "Signal")
         if want_dir != 0 and qty == 0 and cash > 0 and ATR[i - 1] > 0:
-            stop_dist = p["sl_atr_mult"] * ATR[i - 1]
+            stop_dist, tp_dist, sl_ok = risk_distances(p, ATR[i - 1])
             fpx = fill(O[i], want_dir)
             q = cash * p["risk_pct"] / 100 / stop_dist if p["sizing_mode"] == "risk" else cash * p["alloc_pct"] / 100 / fpx
             q = min(q, cash * p["max_leverage"] / fpx)
             if p["scale_by_score"]:
                 q *= min(1.0, abs(want_score) / FULL_SIZE_SCORE)
             q *= want_mult
+            if not sl_ok:  # stop wider than the max stop points: skip this signal
+                q = 0.0
             lot = p.get("lot_units") or 0  # whole exchange lots only (set by the Gold MCX live session; 0 = any quantity)
             if lot:
                 q = np.floor(q / lot + 1e-9) * lot
@@ -108,7 +110,7 @@ def _simulate(feat, p, c, capital):
                 total_cost += entry_cost
                 risk_amt = q * stop_dist
                 sl = fpx - want_dir * stop_dist
-                tp = fpx + want_dir * stop_dist * p["tp_rr"]
+                tp = fpx + want_dir * tp_dist
         want_exit, want_dir = False, 0
 
         # 3. stop and target inside the bar. If both are touched the stop is assumed first. Gaps fill at the open.

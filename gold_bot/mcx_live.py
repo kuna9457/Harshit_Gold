@@ -284,7 +284,7 @@ def snapshot(sess):
             atr_prev = f["ATR"].loc[:position["entry_date"]]
             dist = p["sl_atr_mult"] * (atr_prev.iloc[-2] if len(atr_prev) > 1 else atr_prev.iloc[-1])
             stop_px = position["entry_price"] - sgn * dist if p["use_sl"] else None
-            target_px = position["entry_price"] + sgn * dist * p["tp_rr"] if p["use_tp"] else None
+            target_px = position["entry_price"] + sgn * features.risk_distances(p, dist / p["sl_atr_mult"])[1] if p["use_tp"] else None
     out.update(res=res, position=position, closed=closed, stop=stop_px, target=target_px,
                equity=res["curves"]["Strategy (net of charges)"] if res is not None else None)
     out["next"] = next_action(f, p, position)

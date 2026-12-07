@@ -210,6 +210,11 @@ PARAMS.update({
     "sl_atr_mult": _p(G_RISK, "Stop loss = N x ATR", "float", 1.5, 0.5, 6.0, 0.25),
     "use_tp": _p(G_RISK, "Use take profit", "bool", True),
     "tp_rr": _p(G_RISK, "Take profit = N x stop distance", "float", 2.0, 0.5, 10.0, 0.25),
+    "max_sl_points": _p(G_RISK, "Max stop loss per trade (points, 0 = no limit)", "float", 0.0, 0.0, 100000.0, 50.0,
+                        help="Points = price units (Rs per 10 g on MCX). The stop distance (N x ATR) is checked first: if it is wider "
+                             "than this, the signal is skipped. Quantity is sized from the stop, so risk stays at the risk % you set."),
+    "max_tp_points": _p(G_RISK, "Max take profit per trade (points, 0 = no limit)", "float", 0.0, 0.0, 100000.0, 50.0,
+                        help="Caps the target distance. The target is the smaller of (N x stop distance) and this."),
 
     "sizing_mode": _p(G_SIZE, "Sizing method", "choice", "risk", choices=["risk", "allocation"],
                       help="risk: Qty = risk per trade / stop distance. allocation: fixed share of equity (1.0 = same exposure as buy and hold)."),
