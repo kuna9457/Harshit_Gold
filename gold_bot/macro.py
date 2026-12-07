@@ -153,6 +153,18 @@ def pressure(gold, raw, p, extra, market, window=WINDOW, history=250):
     # today's expected move uses a fit that ends yesterday, so gold's own move today cannot shape its forecast
     prior = fit(d.iloc[-window - 1:-1])
     expected = float(prior[0] + prior[1:] @ last[keys].values)
+    # Past days, same method: each day's expected move comes from a fit that ends the day before.
+    cmp_rows, X, Y = [], d[keys].to_numpy(float), d["gold"].to_numpy(float)
+    for i in range(max(window, len(d) - history), len(d)):
+        a = np.column_stack([np.ones(window), X[i - window:i]])
+        coef = np.linalg.lstsq(a, Y[i - window:i], rcond=None)[0]
+        cmp_rows.append((d.index[i], float(coef[0] + coef[1:] @ X[i]), float(Y[i])))
+    cmp = pd.DataFrame(cmp_rows, columns=["t", "expected", "actual"])
+    big = cmp[cmp["expected"].abs() >= 0.2]  # days where macro had a view
+    cmp_stats = dict(
+        corr=_num(cmp["expected"].corr(cmp["actual"])) if len(cmp) > 3 else None,
+        hit=_num((np.sign(big["expected"]) == np.sign(big["actual"])).mean() * 100) if len(big) else None,
+        days=int(len(cmp)), view_days=int(len(big)))
     rows = []
     for i, k in enumerate(keys):
         beta = r[k].iloc[-1] * W["gold"].std() / W[k].std() if W[k].std() > 0 else np.nan
@@ -170,6 +182,7 @@ def pressure(gold, raw, p, extra, market, window=WINDOW, history=250):
     return dict(as_of=d.index[-1], window=window, score=total, band=None if total is None else _band(total), rows=rows,
                 r2=_num(r2), expected=_num(expected), actual=_num(actual), divergence=note,
                 latest={k: v for k, v in ends.items()},
+                compare=[dict(t=t, expected=_num(e), actual=_num(a)) for t, e, a in cmp_rows], compare_stats=cmp_stats,
                 history=[dict(t=t, v=_num(v)) for t, v in score.tail(history).items()])
 
 
