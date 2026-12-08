@@ -112,11 +112,23 @@ def wanted(p, sc):
     return side, "entry condition met"
 
 
-def _fill(costs, price, bid, ask, side):
-    """Buy at the ask, sell at the bid (the spread is paid there); without a quote, half the preset spread. Plus slippage."""
+def _fill_info(costs, price, bid, ask, side, stream=None, lots=1.0):
+    """Buy at the ask, sell at the bid; when Upstox depth is available & auto_slippage is enabled, walk the order book."""
+    if costs.get("auto_slippage") and stream is not None:
+        book = getattr(stream, "depth_sell" if side > 0 else "depth_buy", None)
+        if book:
+            est = stream.estimate_fill(side, max(float(lots or 1.0), 1.0))
+            if est["vwap"] and est["vwap"] == est["vwap"]:
+                return float(est["vwap"]), "upstox_depth", float(est["slippage_bps"])
     q = ask if side > 0 else bid
     px = q if q == q and q and q > 0 else price + side * costs["spread"] / 2
-    return float(px + side * px * costs["slippage_bps"] / 1e4)
+    bps = float(costs.get("slippage_bps") or 0.0)
+    return float(px + side * px * bps / 1e4), "l1_plus_bps", bps
+
+
+def _fill(costs, price, bid, ask, side, stream=None, lots=1.0):
+    """Buy at the ask, sell at the bid (the spread is paid there); without a quote, half the preset spread. Plus slippage."""
+    return _fill_info(costs, price, bid, ask, side, stream=stream, lots=lots)[0]
 
 
 def _charges(costs, px, q, side):
@@ -138,18 +150,21 @@ def size(sess, p, fill, atr, mult=1.0):
     return float(np.floor(q / lot + 1e-9) * lot)
 
 
-def open_trade(sess, p, side, price, bid, ask, atr, sc, now):
-    fill = _fill(sess["costs"], price, bid, ask, side)
-    q = size(sess, p, fill, atr)
+def open_trade(sess, p, side, price, bid, ask, atr, sc, now, stream=None):
+    est_fill = _fill(sess["costs"], price, bid, ask, side, stream=stream, lots=1.0)
+    q = size(sess, p, est_fill, atr)
     if q <= 0:
         return None
+    lots = q / p["lot_units"]
+    fill, fill_source, slip_bps = _fill_info(sess["costs"], price, bid, ask, side, stream=stream, lots=lots)
     dist, tp_dist, _ = features.risk_distances(p, atr)
-    pos = dict(side="Long" if side > 0 else "Short", qty=q, lots=q / p["lot_units"], entry_time=now.isoformat(timespec="seconds"),
+    pos = dict(side="Long" if side > 0 else "Short", qty=q, lots=lots, entry_time=now.isoformat(timespec="seconds"),
                entry_price=fill, trigger_price=float(price), bid=_f(bid), ask=_f(ask), atr=float(atr),
                stop=fill - side * dist if p["use_sl"] else None, target=fill + side * tp_dist if p["use_tp"] else None,
                risk=q * dist, entry_cost=_charges(sess["costs"], fill, q, side), entry_score=sc["score"],
                signal_day=f"{sc['signal_day']:%Y-%m-%d}", factors=sc["factors"], atr_expanding=sc["atr_expanding"],
-               vol_expanding=sc["vol_expanding"], best=float(price), worst=float(price))
+               vol_expanding=sc["vol_expanding"], best=float(price), worst=float(price),
+               fill_source=fill_source, entry_slippage_bps=slip_bps)
     pos["why"] = _why(p, sc, side)
     sess["live"]["position"] = pos
     day = f"{(now + upstox.IST):%Y-%m-%d}"
@@ -164,10 +179,10 @@ def _why(p, sc, side):
     return (f"score {sc['score']:+.3f} {'>=' if side > 0 else '<='} {side * p['entry_threshold']:+.2f}: " + "; ".join(parts))
 
 
-def close_trade(sess, p, price, bid, ask, reason, now, score):
+def close_trade(sess, p, price, bid, ask, reason, now, score, stream=None):
     pos = sess["live"]["position"]
     sgn = 1 if pos["side"] == "Long" else -1
-    fill = _fill(sess["costs"], price, bid, ask, -sgn)
+    fill, fill_source, slip_bps = _fill_info(sess["costs"], price, bid, ask, -sgn, stream=stream, lots=pos["lots"])
     q, entry = pos["qty"], pos["entry_price"]
     days = max((now.normalize() - pd.Timestamp(pos["entry_time"]).normalize()).days, 0)
     rate = sess["costs"]["financing_long_pct" if sgn > 0 else "financing_short_pct"]
@@ -178,7 +193,7 @@ def close_trade(sess, p, price, bid, ask, reason, now, score):
              entry_price=entry, exit_price=fill, bars=days, exit_reason=reason, gross_pnl=gross, charges=gross - net, net_pnl=net,
              r_multiple=net / pos["risk"] if pos["risk"] > 0 else None, entry_score=pos["entry_score"], exit_score=_f(score),
              trigger_price=pos["trigger_price"], exit_trigger_price=float(price), stop=pos["stop"], target=pos["target"],
-             atr=pos["atr"], why=pos["why"])
+             atr=pos["atr"], why=pos["why"], fill_source=fill_source, exit_slippage_bps=slip_bps)
     st = sess["live"]
     st["trades"].append(t)
     st["position"] = None
@@ -264,7 +279,7 @@ class Engine:
             if self.manual_close:
                 self.manual_close = False
                 if pos is not None:
-                    events.append(("close", close_trade(sess, p, price, bid, ask, "Manual close", now, sc["score"])))
+                    events.append(("close", close_trade(sess, p, price, bid, ask, "Manual close", now, sc["score"], stream=stream)))
                     st["manual_block"] = f"{sc['signal_day']:%Y-%m-%d}"  # no new entry on the signal you just overruled
                     self.pending, pos = None, None
             if pos is not None and trading:
@@ -280,14 +295,14 @@ class Engine:
                 elif reason is None:
                     self.pending = None
                 if reason:
-                    events.append(("close", close_trade(sess, p, price, bid, ask, reason, now, s)))
+                    events.append(("close", close_trade(sess, p, price, bid, ask, reason, now, s, stream=stream)))
                     self.pending = None
             elif pos is None and trading and side:
                 blocks = entry_blocks(sess, p, rules, now, sc["signal_day"], atr)
                 if blocks:
                     self.pending = None
                 elif self._held(("entry", side), rules["confirm_seconds"]):
-                    new = open_trade(sess, p, side, price, bid, ask, atr, sc, now)
+                    new = open_trade(sess, p, side, price, bid, ask, atr, sc, now, stream=stream)
                     if new:
                         events.append(("open", new))
                     else:
@@ -473,11 +488,17 @@ def position_details(snap, sess, price):
     r_ = (lambda x: x / risk) if risk else (lambda x: 0.0)
     stop, target = pos["stop"], pos["target"]
     ist = pos["entry_date"] + upstox.IST
+    spec = sess.get("contract_spec") or {}
+    gpl = spec.get("grams_per_lot")
+    size_txt = f"{pos['lots']:g} lot(s) = {pos['lots'] * gpl:g} g ({q:g} quote units)" if gpl else f"{pos['lots']:g} lot(s) = {q:g} x 10 g"
+    fill_note = ("Upstox depth VWAP" if pos.get("fill_source") == "upstox_depth" else "spread and slippage included")
+    if pos.get("entry_slippage_bps") is not None:
+        fill_note += f", {pos['entry_slippage_bps']:.2f} bp impact"
     rows = [
         ("Contract", snap["stream"].status().get("contract") or sess["underlying"]), ("Side", pos["side"]),
-        ("Size", f"{pos['lots']:g} lot(s) = {q:g} x 10 g"), ("Entered", f"{ist:%a %d %b %Y %H:%M:%S} IST"),
+        ("Size", size_txt), ("Entered", f"{ist:%a %d %b %Y %H:%M:%S} IST"),
         ("Signal price", f"Rs {pos['trigger_price']:,.2f} (bid {pos['bid'] or 0:,.0f} / ask {pos['ask'] or 0:,.0f})"),
-        ("Entry price", f"Rs {entry:,.2f} (spread and slippage included)"),
+        ("Entry price", f"Rs {entry:,.2f} ({fill_note})"),
         ("Why", pos["why"]), ("Last traded price", f"Rs {price:,.2f}"),
         ("Unrealised P&L", f"Rs {pnl:+,.0f} = {r_(pnl):+.2f} R"),
         ("Stop loss", "off" if not stop else f"Rs {stop:,.0f} = entry {'-' if sgn > 0 else '+'} {p['sl_atr_mult']} x ATR {pos['atr']:,.0f}"),

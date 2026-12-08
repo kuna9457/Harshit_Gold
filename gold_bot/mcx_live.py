@@ -22,10 +22,14 @@ from . import binance, data, engine, features, journal, mcx, store, ticks, upsto
 from .config import DEFAULT_PARAMS
 
 SESSION = "mcx"
-# price units in one lot: GOLD 1 kg = 100 x 10 g, GOLDM 100 g = 10 x 10 g; Ten / Guinea / Petal are quoted per lot unit
-LOT_UNITS = {"GOLD": 100, "GOLDM": 10, "GOLDTEN": 1, "GOLDGUINEA": 1, "GOLDPETAL": 1}
+# fallback price units in one lot when offline; live sessions read qty_multiplier directly from Upstox
+LOT_UNITS = dict(upstox.FALLBACK_LOT_UNITS)
 OHLCV = ["Open", "High", "Low", "Close", "Volume"]
 MCX_CLOSE_UTC = pd.Timedelta(hours=18)  # 23:30 IST
+
+
+def lot_units(underlying):
+    return upstox.lot_units(underlying)
 
 
 def _now():
@@ -33,19 +37,24 @@ def _now():
 
 
 # ---------------------------------------------------------------- session
-def start(params, underlying, costs, capital, label, fixed_lots=None, mode="daily", rules=None):
+def start(params, underlying, costs, capital, label, fixed_lots=None, mode="daily", rules=None,
+          upstox_auto=False, upstox_meta=None):
     """fixed_lots: trade exactly this many lots every time (capital is then only the base for P&L %); None = size from
     capital with the strategy's sizing rule, rounded down to whole lots."""
     p = {k: v for k, v in params.items() if k in DEFAULT_PARAMS}
-    lot = LOT_UNITS.get(underlying, 1)
+    if "max_leverage" in params and upstox_auto:
+        p["max_leverage"] = float(params["max_leverage"])
+    spec = upstox.contract_specs(underlying)
+    lot = float(spec["qty_multiplier"])
     p["lot_units"] = lot
     if fixed_lots:
         p["fixed_lots"] = int(fixed_lots)
     s = dict(strategy=label, underlying=underlying, params=p, costs={**costs, "lot_size": float(lot)}, capital=float(capital),
-             started=_now().isoformat(timespec="seconds"), scores={}, mode=mode, rules=rules or {})
+             started=_now().isoformat(timespec="seconds"), scores={}, mode=mode, rules=rules or {},
+             upstox_auto=bool(upstox_auto), contract_spec=spec, upstox_meta=upstox_meta or {})
     store.set_session(s, SESSION)
     journal.activity("session started", session=s["started"], underlying=underlying, strategy=label, capital=float(capital),
-                     params=p, costs=s["costs"], mode=mode, rules=s["rules"])
+                     params=p, costs=s["costs"], mode=mode, rules=s["rules"], upstox_auto=bool(upstox_auto))
     return s
 
 
@@ -173,7 +182,7 @@ def capital_for_lots(p, underlying, lots, price):
     """The capital at which the strategy's own sizing rule would buy `lots` lots at `price`, rounded up to Rs 1,000.
     Allocation sizing: lots x lot value / min(allocation, leverage cap). Risk sizing: lots x lot units x stop distance /
     risk %, with the stop = stop multiple x today's real MCX ATR (and never below what the leverage cap allows)."""
-    units = lots * LOT_UNITS.get(underlying, 1)
+    units = lots * lot_units(underlying)
     notional = units * price
     need = notional / max(p["max_leverage"], 1e-9)
     if p["sizing_mode"] == "allocation":
@@ -623,11 +632,14 @@ def settings_tables(sess):
                 rows.append({"Group": g + (" (OFF)" if off.get(g) else ""), "Setting": s["label"], "Value": str(p[k])})
     other = pd.DataFrame(rows)
     c = sess["costs"]
+    spec = sess.get("contract_spec") or upstox.contract_specs(sess["underlying"])
     ses = pd.DataFrame([
         ("Contract", f"MCX {sess['underlying']} (front month, rolled {upstox.ROLL_DAYS} days before expiry)"),
         ("Position size", f"fixed {p['fixed_lots']} lot(s)" if p.get("fixed_lots") else "from capital with the sizing rule, whole lots"),
-        ("One lot", f"{p['lot_units']} x 10 g"), ("Paper capital", f"Rs {sess['capital']:,.0f}"),
+        ("One lot", f"{p['lot_units']} quote units ({spec.get('grams_per_lot', '?')} g, source: {spec.get('source', 'upstox')})"),
+        ("Paper capital", f"Rs {sess['capital']:,.0f}"),
         ("Started", f"{pd.Timestamp(sess['started']) + upstox.IST:%d %b %Y %H:%M} IST"), ("Strategy name", sess["strategy"]),
+        ("Upstox auto mode", "ON (live specs, margin leverage, charges & depth slippage)" if sess.get("upstox_auto") else "OFF (manual/preset)"),
         ("Charges", f"spread {c['spread']}, slippage {c['slippage_bps']} bp, buy {c['pct_buy']}% / sell {c['pct_sell']}%, "
                     f"Rs {c['fixed_per_order']} an order, Rs {c['commission_per_lot']} a lot, financing {c['financing_long_pct']}% a year"),
     ], columns=["Session", "Value"])

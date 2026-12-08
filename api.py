@@ -159,12 +159,18 @@ def token_state():
 
 def feed(stream):
     st = stream.status()
+    buy_lv = getattr(stream, "depth_buy", [])[:5]
+    sell_lv = getattr(stream, "depth_sell", [])[:5]
+    slip = stream.estimate_fill(+1, 1.0) if (buy_lv or sell_lv) else None
     return dict(connected=st["connected"], tick_age=None if st["age"] == float("inf") else st["age"],
                 trade_age=None if st["trade_age"] == float("inf") else st["trade_age"],
                 latency_ms=st["latency"] * 1000 if st["latency"] == st["latency"] else None, rate=st["rate"],
                 messages=st["messages"], trades=st["trades"], reconnects=st["reconnects"], contract=st["contract"],
                 market=st["market"], error=st["error"], ltp=stream.last, ltq=stream.last_qty, bid=stream.bid, ask=stream.ask,
-                ltt=pd.Timestamp(stream.ltt, unit="s") if stream.ltt else None, day=stream.day)
+                ltt=pd.Timestamp(stream.ltt, unit="s") if stream.ltt else None, day=stream.day,
+                depth_buy=buy_lv, depth_sell=sell_lv,
+                slippage_1lot_bps=slip["slippage_bps"] if slip else None,
+                spread=slip["spread"] if slip else (stream.ask - stream.bid if stream.bid == stream.bid and stream.ask == stream.ask else None))
 
 
 def money(sess, snap, trd):
@@ -190,7 +196,9 @@ def overview():
         return js(out)
     sp = {**DEFAULT_PARAMS, **sess["params"]}
     out["session"] = dict(strategy=sess["strategy"], underlying=sess["underlying"], started=sess["started"],
-                          mode=sess.get("mode", "daily"), capital=sess["capital"], fixed_lots=sp.get("fixed_lots"), lot_units=sp["lot_units"])
+                          mode=sess.get("mode", "daily"), capital=sess["capital"], fixed_lots=sp.get("fixed_lots"),
+                          lot_units=sp["lot_units"], upstox_auto=bool(sess.get("upstox_auto")),
+                          contract_spec=sess.get("contract_spec"), upstox_meta=sess.get("upstox_meta"))
     out["feed"] = feed(trd.stream)
     out["trader"] = dict(ticks=trd.ticks, recalcs=trd.recalcs, error=trd.error, last=trd.last_trigger,
                          last_at=trd.last_trigger_at, calc_ms=trd.last_calc_ms,
@@ -297,8 +305,12 @@ def _named(name):
 @app.get("/api/session/options", dependencies=[Depends(auth)])
 def session_options():
     names = store.list_named()
-    return js(dict(settings=["__startup__"] + names, underlyings=[dict(key=k, label=upstox.UNDERLYINGS[k], lot_units=v)
-                                                               for k, v in mcx_live.LOT_UNITS.items()],
+    specs = cached("upx_underlyings", 300, upstox.underlyings)
+    if isinstance(specs, dict) and specs.get("error"):
+        specs = [dict(underlying=k, label=upstox.UNDERLYINGS[k], lot_units=v, qty_multiplier=v)
+                 for k, v in mcx_live.LOT_UNITS.items()]
+    underlyings = [dict(key=s["underlying"], **{k: v for k, v in s.items() if k != "underlying"}) for s in specs]
+    return js(dict(settings=["__startup__"] + names, underlyings=underlyings,
                    presets=[k for k in COST_PRESETS if k.startswith("MCX")], default_preset="MCX gold, Upstox data (INR per 10 g)"))
 
 
@@ -318,31 +330,73 @@ def settings_view(name: str):
 
 @app.post("/api/session/preview", dependencies=[Depends(auth)])
 def session_preview(body: dict = Body(...)):
-    """Lots or capital at today's price, and Upstox's margin, before starting."""
+    """Lots or capital at today's price, plus live Upstox specs, margin leverage, brokerage, and depth slippage."""
     d = _named(body.get("settings", "__startup__"))
     p = {**DEFAULT_PARAMS, **{k: v for k, v in (d.get("params") or {}).items() if k in DEFAULT_PARAMS}}
     und = body.get("underlying", "GOLDM")
-    lot = mcx_live.LOT_UNITS[und]
+    spec = upstox.contract_specs(und)
+    lot = float(spec["qty_multiplier"])
+    auto_upx = bool(body.get("auto_upstox", False))
+    auto_lev = bool(body.get("auto_leverage", True))
+    use_broker_cap = bool(body.get("use_broker_capital", False))
     try:
         q = upstox.live_price(upstox.PREFIX + und)
-        contract = upstox.front(und)["trading_symbol"]
+        contract = spec["trading_symbol"] or upstox.front(und)["trading_symbol"]
     except Exception as e:
         return {"error": f"No live MCX quote: {journal.mask(e)[:160]}"}
-    out = dict(price=q["price"], contract=contract, lot_value=q["price"] * lot)
+    out = dict(price=q["price"], bid=q.get("bid"), ask=q.get("ask"), contract=contract,
+               lot_value=q["price"] * lot, spec=spec, auto_upstox=auto_upx)
+
+    # 1. Fetch 1-lot Upstox margin so effective exchange leverage is known before capital-mode sizing
+    mg1 = None
+    try:
+        mg1 = upstox.margin_details(und, 1, price=q["price"])
+        out["effective_leverage"] = mg1.get("effective_leverage")
+    except Exception as e:
+        out["margin_error"] = journal.mask(e)[:160]
+
+    # 2. Fetch available commodity funds when logged in (optional capital source)
+    if upstox.configured():
+        try:
+            fnd = upstox.funds()
+            out["funds"] = fnd.get("commodity")
+        except Exception as e:
+            out["funds_error"] = journal.mask(e)[:160]
+
+    if auto_upx and auto_lev and mg1 and mg1.get("effective_leverage"):
+        p["max_leverage"] = float(mg1["effective_leverage"])
+    out["effective_max_leverage"] = float(p["max_leverage"])
+
     if body.get("mode") == "lots":
         lots = max(int(body.get("lots") or 1), 1)
         out["capital"], _ = mcx_live.capital_for_lots(p, und, lots, q["price"])
         out["lots"] = lots
     else:
-        cap = float(body.get("capital") or 0)
+        cap = float((out.get("funds") or {}).get("available_margin") or 0) if use_broker_cap else 0.0
+        if cap <= 0:
+            cap = float(body.get("capital") or 0)
         units = cap * p["alloc_pct"] / 100 / q["price"] if p["sizing_mode"] == "allocation" else \
             cap * p["risk_pct"] / 100 / mcx_live.capital_for_lots(p, und, 1, q["price"])[1]
         units = min(units, cap * p["max_leverage"] / q["price"])
         out["capital"], out["lots"] = cap, int(units // lot)
+
+    n_lots = max(int(out["lots"]), 1)
     try:
-        out["margin"] = upstox.margin(und, max(out["lots"], 1))
+        mg = mg1 if (mg1 and n_lots == 1) else upstox.margin_details(und, n_lots, price=q["price"])
+        out["margin"] = mg["required_margin"]
+        out["margin_details"] = mg
     except Exception as e:
         out["margin_error"] = journal.mask(e)[:160]
+
+    try:
+        out["brokerage"] = upstox.brokerage(und, n_lots, price=q["price"])
+    except Exception as e:
+        out["brokerage_error"] = journal.mask(e)[:160]
+
+    try:
+        out["slippage"] = upstox.live_slippage(und, n_lots)
+    except Exception as e:
+        out["slippage_error"] = journal.mask(e)[:160]
     return js(out)
 
 
@@ -358,20 +412,32 @@ def session_start(body: dict = Body(...)):
     name = body.get("settings", "__startup__")
     d = _named(name)
     und = body.get("underlying", "GOLDM")
-    if und not in mcx_live.LOT_UNITS:
+    if und not in upstox.UNDERLYINGS and und not in mcx_live.LOT_UNITS:
         raise HTTPException(400, "Unknown contract")
     preset = body.get("preset") or "MCX gold, Upstox data (INR per 10 g)"
     costs = {**COST_PRESETS[preset]}
     pv = session_preview(dict(body, settings=name))
     if pv.get("error"):
         raise HTTPException(400, pv["error"])
+    params = {**DEFAULT_PARAMS, **(d.get("params") or {})}
+    auto_upx = bool(body.get("auto_upstox", False))
+    if auto_upx:
+        if body.get("auto_leverage", True) and pv.get("effective_max_leverage"):
+            params["max_leverage"] = float(pv["effective_max_leverage"])
+        if (pv.get("brokerage") or {}).get("costs"):
+            costs = {**costs, **pv["brokerage"]["costs"]}
+        if pv.get("slippage"):
+            costs["spread"] = float(pv["slippage"].get("spread") or costs["spread"])
+            costs["slippage_bps"] = float(pv["slippage"].get("slippage_bps") or 0.0)
+            costs["auto_slippage"] = True
     fixed = int(body.get("lots") or 1) if body.get("mode") == "lots" else None
     label = "Startup settings" if name == "__startup__" else name
     kind = "daily" if body.get("signal") == "daily" else "live"
     rules = {k: max(int(body[k]), 1 if k == "max_entries_per_day" else 0) for k in
              ("confirm_seconds", "reentry_minutes", "max_entries_per_day") if body.get(k) not in (None, "")}
-    mcx_live.start({**DEFAULT_PARAMS, **(d.get("params") or {})}, und, costs, float(pv["capital"]), label, fixed_lots=fixed,
-                   mode=kind, rules=rules)
+    meta = {k: pv[k] for k in ("spec", "margin_details", "brokerage", "slippage", "effective_max_leverage") if k in pv}
+    mcx_live.start(params, und, costs, float(pv["capital"]), label, fixed_lots=fixed,
+                   mode=kind, rules=rules, upstox_auto=auto_upx, upstox_meta=meta)
     trader()
     return {"ok": True}
 
@@ -621,6 +687,86 @@ def broker_token(body: dict = Body(...)):
         raise HTTPException(400, "That is not an Upstox token (a long text with two dots) or a login code.")
     _CACHE.pop("token", None)
     return js(dict(ok=True, token=token_state()))
+
+
+def _safe_upx(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs), None
+    except Exception as e:
+        return None, journal.mask(e)[:220]
+
+
+@app.get("/api/broker/funds", dependencies=[Depends(auth)])
+def broker_funds():
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token first.")
+    data, err = _safe_upx(upstox.funds)
+    return js(dict(funds=data, error=err))
+
+
+@app.get("/api/broker/orders", dependencies=[Depends(auth)])
+def broker_orders():
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token first.")
+    orders, o_err = _safe_upx(upstox.orders)
+    trades, t_err = _safe_upx(upstox.trades)
+    return js(dict(orders=orders or [], trades=trades or [], errors={k: v for k, v in (("orders", o_err), ("trades", t_err)) if v}))
+
+
+@app.get("/api/broker/positions", dependencies=[Depends(auth)])
+def broker_positions():
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token first.")
+    pos, err = _safe_upx(upstox.positions)
+    return js(dict(positions=pos or [], error=err))
+
+
+@app.get("/api/broker/summary", dependencies=[Depends(auth)])
+def broker_summary(refresh_specs: bool = False):
+    """Read-only Upstox snapshot: MCX contract specs, funds/margin, orders, executed trades, and open positions."""
+    specs, sp_err = _safe_upx(upstox.underlyings, refresh=refresh_specs)
+    out = dict(configured=upstox.configured(), token=token_state(), specs=specs or [], errors={})
+    if sp_err:
+        out["errors"]["specs"] = sp_err
+    if not upstox.configured():
+        return js(out)
+    fnd, f_err = _safe_upx(upstox.funds)
+    ord_, o_err = _safe_upx(upstox.orders)
+    trd, t_err = _safe_upx(upstox.trades)
+    pos, p_err = _safe_upx(upstox.positions)
+    out.update(funds=fnd, orders=ord_ or [], trades=trd or [], positions=pos or [])
+    for k, v in (("funds", f_err), ("orders", o_err), ("trades", t_err), ("positions", p_err)):
+        if v:
+            out["errors"][k] = v
+    # Enrich MCX specs with 1-lot live margin & leverage when token is active
+    enriched = []
+    for sp in (specs or []):
+        item = dict(sp)
+        mg, m_err = _safe_upx(upstox.margin_details, sp["underlying"], 1)
+        if mg:
+            item.update(required_margin=mg["required_margin"], span_margin=mg["span_margin"],
+                        exposure_margin=mg["exposure_margin"], notional=mg["notional"],
+                        effective_leverage=mg["effective_leverage"])
+        elif m_err:
+            item["margin_error"] = m_err
+        enriched.append(item)
+    out["specs"] = enriched
+    return js(out)
+
+
+@app.get("/api/broker/quote-details", dependencies=[Depends(auth)])
+def broker_quote_details(underlying: str = "GOLDM", lots: int = 1):
+    """Live Upstox contract specs, 5-level depth slippage, margin & leverage, and brokerage charges for `lots`."""
+    if not upstox.configured():
+        raise HTTPException(400, "Add the Upstox token first.")
+    spec = upstox.contract_specs(underlying)
+    q, q_err = _safe_upx(upstox.live_price, upstox.PREFIX + spec["underlying"])
+    px = q["price"] if q else None
+    mg, m_err = _safe_upx(upstox.margin_details, spec["underlying"], lots, "BUY", px)
+    brk, b_err = _safe_upx(upstox.brokerage, spec["underlying"], lots, px) if px else (None, q_err)
+    slip, s_err = _safe_upx(upstox.live_slippage, spec["underlying"], lots)
+    return js(dict(spec=spec, quote=q, margin=mg, brokerage=brk, slippage=slip,
+                   errors={k: v for k, v in (("quote", q_err), ("margin", m_err), ("brokerage", b_err), ("slippage", s_err)) if v}))
 
 
 # ---------------------------------------------------------------- startup: resume a running session

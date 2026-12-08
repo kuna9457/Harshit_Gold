@@ -45,6 +45,7 @@ UNDERLYINGS = {  # MCX gold contracts; all quoted in Rs per 10 g except Guinea (
     "GOLDGUINEA": "Gold Guinea, 8 g (quote per 8 g)",
     "GOLDPETAL": "Gold Petal, 1 g (quote per 1 g)",
 }
+FALLBACK_LOT_UNITS = {"GOLD": 100, "GOLDM": 10, "GOLDTEN": 1, "GOLDGUINEA": 1, "GOLDPETAL": 1}
 ROLL_DAYS = 10  # switch to the next contract this many days before expiry (before the tender / delivery period)
 IST = pd.Timedelta(hours=5, minutes=30)
 
@@ -134,22 +135,35 @@ def _err(d):
         return str(d)[:200]
 
 
-def _get(path, params=None, tries=3):
+def _request(method, path, params=None, json_body=None, tries=3):
     if not token():
         raise RuntimeError("No Upstox token. Put UPSTOX_ACCESS_TOKEN in the .env file (see .env.example).")
+    headers = {"Accept": "application/json", "Authorization": f"Bearer {token()}"}
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
     for k in range(tries):
-        r = requests.get(API + path, params=params, timeout=30,
-                         headers={"Accept": "application/json", "Authorization": f"Bearer {token()}"})
+        r = requests.request(method, API + path, params=params, json=json_body, timeout=30, headers=headers)
         if r.status_code == 429:
             time.sleep(1 + k)
             continue
         if r.status_code == 401:
             raise RuntimeError("Upstox says the token is invalid or expired (401). Make a new one and put it in .env.")
-        d = r.json()
+        try:
+            d = r.json()
+        except Exception:
+            d = {"message": r.text[:200]}
         if r.status_code != 200:
             raise RuntimeError(f"Upstox error {r.status_code}: {_err(d)}")
         return d
     raise RuntimeError("Upstox rate limit; try again in a minute.")
+
+
+def _get(path, params=None, tries=3):
+    return _request("GET", path, params=params, tries=tries)
+
+
+def _post(path, json_body=None, tries=3):
+    return _request("POST", path, json_body=json_body, tries=tries)
 
 
 def check():
@@ -162,13 +176,20 @@ def check():
 def contracts(underlying="GOLD", refresh=False):
     """Live MCX futures for one gold product, nearest expiry first (from Upstox's daily instrument file, no login needed)."""
     path = STORE / "MCX_instruments.json"
-    if refresh or not path.exists() or time.time() - path.stat().st_mtime > 12 * 3600:
-        r = requests.get(INSTRUMENTS_URL, timeout=60)
-        r.raise_for_status()
-        rows = json.load(io.TextIOWrapper(gzip.GzipFile(fileobj=io.BytesIO(r.content)), encoding="utf-8"))
-        keep = [x for x in rows if x.get("instrument_type") == "FUT" and x.get("segment") == "MCX_FO"
-                and str(x.get("underlying_symbol", "")).upper() in UNDERLYINGS]
-        path.write_text(json.dumps(keep))
+    stale = not path.exists() or time.time() - path.stat().st_mtime > 12 * 3600
+    tried_recently = time.time() - _MEM.get("inst_try", 0) < 300
+    if refresh or (stale and not tried_recently):
+        _MEM["inst_try"] = time.time()
+        try:
+            r = requests.get(INSTRUMENTS_URL, timeout=15)
+            r.raise_for_status()
+            rows = json.load(io.TextIOWrapper(gzip.GzipFile(fileobj=io.BytesIO(r.content)), encoding="utf-8"))
+            keep = [x for x in rows if x.get("instrument_type") == "FUT" and x.get("segment") == "MCX_FO"
+                    and str(x.get("underlying_symbol", "")).upper() in UNDERLYINGS]
+            path.write_text(json.dumps(keep))
+        except Exception:
+            if not path.exists():
+                raise
     rows = [x for x in json.loads(path.read_text()) if str(x.get("underlying_symbol", "")).upper() == underlying]
     df = pd.DataFrame(rows)
     if df.empty:
@@ -326,41 +347,406 @@ def klines(symbol, update=True):
 def front(underlying="GOLD", roll_days=ROLL_DAYS):
     """The contract the live bot follows right now (same roll rule as the history)."""
     cs = contracts(underlying)
+    if cs.empty:
+        raise RuntimeError(f"No live MCX futures found for {underlying}.")
     now = pd.Timestamp.now(tz="UTC").tz_localize(None)
     live = cs[cs["expiry"] - pd.Timedelta(days=roll_days) > now]
     return (live if len(live) else cs).iloc[0]
 
 
-def quote_now(key):
+def contract_specs(underlying="GOLD", refresh=False):
+    """Live contract specifications directly from Upstox's MCX instrument master (no login required)."""
+    u = name_of(str(underlying)).upper()
+    if refresh:
+        contracts(u, refresh=True)
+    try:
+        fr = front(u)
+        lot_size = int(float(fr.get("lot_size") or 1) or 1)
+        qty_mult = float(fr.get("qty_multiplier") or FALLBACK_LOT_UNITS.get(u, 1) or 1.0)
+        tick_raw = float(fr.get("tick_size") or 100.0)
+        tick_size = tick_raw / 100.0 if tick_raw >= 100 else tick_raw
+        freeze_qty = float(fr.get("freeze_quantity") or 0.0)
+        freeze_lots = int(freeze_qty // lot_size) if lot_size and freeze_qty else 0
+        grams = int(round(qty_mult * 10)) if lot_size == 1 and qty_mult > 1 else lot_size
+        return {
+            "underlying": u,
+            "label": UNDERLYINGS.get(u, u),
+            "instrument_key": str(fr["instrument_key"]),
+            "trading_symbol": str(fr["trading_symbol"]),
+            "expiry": pd.Timestamp(fr["expiry"]).date().isoformat(),
+            "lot_size": lot_size,
+            "qty_multiplier": qty_mult,
+            "lot_units": qty_mult,
+            "grams_per_lot": grams,
+            "tick_size": tick_size,
+            "tick_size_raw": tick_raw,
+            "freeze_quantity": freeze_qty,
+            "freeze_lots": freeze_lots,
+            "price_quote_unit": str(fr.get("price_quote_unit") or "GRMS"),
+            "source": "upstox",
+        }
+    except Exception:
+        qty_mult = float(FALLBACK_LOT_UNITS.get(u, 1))
+        return {
+            "underlying": u,
+            "label": UNDERLYINGS.get(u, u),
+            "instrument_key": "",
+            "trading_symbol": u,
+            "expiry": "",
+            "lot_size": {"GOLD": 1, "GOLDM": 100, "GOLDTEN": 10, "GOLDGUINEA": 8, "GOLDPETAL": 1}.get(u, 1),
+            "qty_multiplier": qty_mult,
+            "lot_units": qty_mult,
+            "grams_per_lot": int(qty_mult * 10) if u in ("GOLD", "GOLDM", "GOLDTEN") else (8 if u == "GOLDGUINEA" else 1),
+            "tick_size": 1.0,
+            "tick_size_raw": 100.0,
+            "freeze_quantity": 0.0,
+            "freeze_lots": 0,
+            "price_quote_unit": "GRMS",
+            "source": "fallback",
+        }
+
+
+def lot_units(underlying="GOLD"):
+    """Price multiplier per 1 lot directly from Upstox (qty_multiplier), with offline fallback."""
+    return float(contract_specs(underlying)["qty_multiplier"])
+
+
+def underlyings(refresh=False):
+    """All MCX gold products with live specs from Upstox."""
+    if refresh:
+        contracts("GOLD", refresh=True)
+    return [contract_specs(k) for k in UNDERLYINGS]
+
+
+def _norm_depth_levels(rows, lot_size=1.0):
+    out = []
+    for x in rows or []:
+        p = float(x.get("price") or 0)
+        q = float(x.get("quantity") or 0)
+        if p > 0 and q > 0:
+            lots = q / lot_size if (lot_size > 1 and q >= lot_size) else q
+            out.append((p, float(lots)))
+    return out
+
+
+def estimate_depth_fill(buy_levels, sell_levels, side, lots=1.0, fallback_price=None):
+    """Walks Upstox order-book depth for `lots` lots. Returns VWAP fill, L1 spread, and impact slippage (bps)."""
+    lots = max(float(lots or 1.0), 1e-6)
+    best_bid = float(buy_levels[0][0]) if buy_levels else float("nan")
+    best_ask = float(sell_levels[0][0]) if sell_levels else float("nan")
+    has_l1 = best_bid == best_bid and best_ask == best_ask and best_bid > 0 and best_ask > 0
+    mid = (best_bid + best_ask) / 2.0 if has_l1 else (float(fallback_price) if fallback_price else float("nan"))
+    spread = (best_ask - best_bid) if has_l1 else 0.0
+    book = sell_levels if side > 0 else buy_levels
+    if not book:
+        px = best_ask if (side > 0 and best_ask == best_ask) else best_bid if (side < 0 and best_bid == best_bid) else mid
+        return dict(vwap=px, best=px, mid=mid, spread=spread, slippage_pts=0.0, slippage_bps=0.0,
+                    half_spread_bps=(spread / 2 / mid * 1e4) if (mid and mid == mid) else 0.0,
+                    levels_used=0, depth_covered=False)
+    rem, cost, filled, levels = lots, 0.0, 0.0, 0
+    for px, q in book:
+        if px <= 0 or q <= 0:
+            continue
+        take = min(rem, q)
+        cost += take * px
+        filled += take
+        rem -= take
+        levels += 1
+        if rem <= 1e-9:
+            break
+    if rem > 1e-9 and book:
+        cost += rem * book[-1][0]
+        filled += rem
+    vwap = cost / filled if filled > 0 else float(book[0][0])
+    best = float(book[0][0])
+    slip_pts = abs(vwap - best)
+    slip_bps = (slip_pts / mid * 1e4) if (mid and mid == mid and mid > 0) else 0.0
+    half_bps = (spread / 2 / mid * 1e4) if (mid and mid == mid and mid > 0) else 0.0
+    return dict(vwap=float(vwap), best=best, mid=float(mid) if mid == mid else best, spread=float(spread),
+                slippage_pts=float(slip_pts), slippage_bps=float(slip_bps), half_spread_bps=float(half_bps),
+                levels_used=levels, depth_covered=(rem <= 1e-9))
+
+
+def quote_now(key, lot_size=1.0):
     d = _get("/v2/market-quote/quotes", dict(instrument_key=key)).get("data") or {}
     q = next(iter(d.values()), None)
     if not q:
         raise RuntimeError("Upstox returned no quote.")
     ltp = float(q.get("last_price") or 0)
     depth = q.get("depth") or {}
-    bid = float((depth.get("buy") or [{}])[0].get("price") or 0) or ltp
-    ask = float((depth.get("sell") or [{}])[0].get("price") or 0) or ltp
+    buy_levels = _norm_depth_levels(depth.get("buy"), lot_size)
+    sell_levels = _norm_depth_levels(depth.get("sell"), lot_size)
+    bid = buy_levels[0][0] if buy_levels else float((depth.get("buy") or [{}])[0].get("price") or 0) or ltp
+    ask = sell_levels[0][0] if sell_levels else float((depth.get("sell") or [{}])[0].get("price") or 0) or ltp
     return dict(price=ltp, bid=bid, ask=ask, volume=float(q.get("volume") or 0),
+                depth_buy=buy_levels, depth_sell=sell_levels,
                 time=pd.Timestamp.now(tz="UTC").tz_localize(None))
 
 
-def margin(underlying, lots, side="BUY"):
-    """Upstox's margin requirement (Rs) for `lots` lots of the front contract, overnight (product D). Read only.
-    For MCX futures Upstox counts quantity in lots."""
-    fr = front(underlying)
-    r = requests.post(API + "/v2/charges/margin", timeout=30,
-                      json={"instruments": [{"instrument_key": fr["instrument_key"], "quantity": int(lots),
-                                             "transaction_type": side, "product": "D"}]},
-                      headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token()}"})
-    d = r.json()
-    if r.status_code != 200:
-        raise RuntimeError(f"Upstox margin error {r.status_code}: {_err(d)}")
-    return float(d["data"]["required_margin"])
+def _api_quantity(spec, lots):
+    """Upstox charges/order APIs expect quantity as lots * lot_size (e.g. 100 for 1 lot of GOLDM, 1 for GOLD)."""
+    return max(int(lots), 1) * max(int(spec["lot_size"]), 1)
+
+
+def margin_details(underlying, lots=1, side="BUY", price=None, product="D"):
+    """Upstox margin breakdown (SPAN, exposure, required/final) + computed effective leverage for `lots` lots."""
+    spec = contract_specs(underlying)
+    n_lots = max(int(lots), 1)
+    d = _post("/v2/charges/margin", {
+        "instruments": [{
+            "instrument_key": spec["instrument_key"],
+            "quantity": _api_quantity(spec, n_lots),
+            "transaction_type": side,
+            "product": product,
+        }]
+    }).get("data") or {}
+    req = float(d.get("required_margin") or 0.0)
+    fin = float(d.get("final_margin") or req)
+    first = (d.get("margins") or [{}])[0]
+    px = float(price) if price else None
+    if px is None:
+        try:
+            q = quote_now(spec["instrument_key"], spec["lot_size"])
+            px = (q["bid"] + q["ask"]) / 2 if q["bid"] and q["ask"] else q["price"]
+        except Exception:
+            px = None
+    notional = (px * spec["qty_multiplier"] * n_lots) if px else None
+    eff_lev = (notional / req) if (notional and req > 0) else None
+    return {
+        "underlying": spec["underlying"],
+        "contract": spec["trading_symbol"],
+        "lots": n_lots,
+        "api_quantity": _api_quantity(spec, n_lots),
+        "required_margin": req,
+        "final_margin": fin,
+        "margin_per_lot": req / n_lots if req else 0.0,
+        "span_margin": float(first.get("span_margin") or 0.0),
+        "exposure_margin": float(first.get("exposure_margin") or 0.0),
+        "additional_margin": float(first.get("additional_margin") or 0.0),
+        "tender_margin": float(first.get("tender_margin") or 0.0),
+        "notional": notional,
+        "effective_leverage": round(eff_lev, 2) if eff_lev else None,
+        "product": product,
+    }
+
+
+def margin(underlying, lots=1, side="BUY"):
+    """Upstox's margin requirement (Rs) for `lots` lots of the front contract, overnight (product D). Read only."""
+    return margin_details(underlying, lots, side)["required_margin"]
+
+
+def brokerage(underlying, lots=1, price=None, product="D"):
+    """Fetches exact Upstox brokerage + statutory charges (BUY & SELL) and maps them into the engine's `costs` dict."""
+    spec = contract_specs(underlying)
+    n_lots = max(int(lots), 1)
+    api_qty = _api_quantity(spec, n_lots)
+    if price is None:
+        q = quote_now(spec["instrument_key"], spec["lot_size"])
+        price = (q["bid"] + q["ask"]) / 2 if q["bid"] and q["ask"] else q["price"]
+    price = float(price)
+
+    def one(side):
+        d = _get("/v2/charges/brokerage", {
+            "instrument_token": spec["instrument_key"],
+            "quantity": api_qty,
+            "product": product,
+            "transaction_type": side,
+            "price": price,
+        }).get("data", {}).get("charges") or {}
+        taxes = d.get("taxes") or {}
+        other = d.get("other_taxes") or {}
+        brok = float(d.get("brokerage") or 0.0)
+        gst = float(taxes.get("gst") or 0.0)
+        stt = float(taxes.get("stt") or 0.0)
+        stamp = float(taxes.get("stamp_duty") or 0.0)
+        txn = float(other.get("transaction") or 0.0)
+        clr = float(other.get("clearing") or 0.0)
+        sebi = float(other.get("sebi_turnover") or 0.0)
+        tot = float(d.get("total") or 0.0)
+        return dict(total=tot, brokerage=brok, gst=gst, stt=stt, stamp_duty=stamp,
+                    transaction=txn, clearing=clr, sebi_turnover=sebi)
+
+    buy, sell = one("BUY"), one("SELL")
+    notional = price * spec["qty_multiplier"] * n_lots
+    # Engine formula: px * qty * pct / 100 + qty / lot_size * commission_per_lot + fixed_per_order
+    # Keep fixed brokerage + its 18% GST in fixed_per_order, and map all turnover-scaled fees/taxes into pct_buy/pct_sell.
+    brok_buy = buy["brokerage"] * 1.18
+    brok_sell = sell["brokerage"] * 1.18
+    fixed = round((brok_buy + brok_sell) / 2.0, 2)
+    pct_buy = max(0.0, (buy["total"] - brok_buy) / notional * 100.0) if notional > 0 else 0.0
+    pct_sell = max(0.0, (sell["total"] - brok_sell) / notional * 100.0) if notional > 0 else 0.0
+    costs = dict(
+        spread=0.0,
+        slippage_bps=0.0,
+        commission_per_lot=0.0,
+        lot_size=float(spec["qty_multiplier"]),
+        pct_buy=round(pct_buy, 6),
+        pct_sell=round(pct_sell, 6),
+        fixed_per_order=fixed,
+        financing_long_pct=0.0,
+        financing_short_pct=0.0,
+    )
+    return dict(underlying=spec["underlying"], contract=spec["trading_symbol"], lots=n_lots, price=price,
+                notional=notional, buy=buy, sell=sell, round_trip=buy["total"] + sell["total"], costs=costs)
+
+
+def live_slippage(underlying, lots=1, stream=None):
+    """Computes live spread & order-book impact slippage (bps) from Upstox depth (websocket first, else REST quote)."""
+    spec = contract_specs(underlying)
+    n_lots = max(float(lots or 1), 1.0)
+    if stream is not None and stream.fresh() and (getattr(stream, "depth_buy", None) or getattr(stream, "depth_sell", None)):
+        buy_lv, sell_lv = stream.depth_buy, stream.depth_sell
+        px, src = stream.mid if stream.mid == stream.mid else stream.last, "websocket"
+    else:
+        q = quote_now(spec["instrument_key"], spec["lot_size"])
+        buy_lv, sell_lv = q.get("depth_buy", []), q.get("depth_sell", [])
+        px, src = (q["bid"] + q["ask"]) / 2 if q["bid"] and q["ask"] else q["price"], "rest"
+    est_buy = estimate_depth_fill(buy_lv, sell_lv, +1, n_lots, px)
+    est_sell = estimate_depth_fill(buy_lv, sell_lv, -1, n_lots, px)
+    slip_bps = max(est_buy["slippage_bps"], est_sell["slippage_bps"])
+    return dict(source=src, lots=n_lots, spread=est_buy["spread"], slippage_bps=round(slip_bps, 3),
+                half_spread_bps=round(est_buy["half_spread_bps"], 3), buy_vwap=est_buy["vwap"], sell_vwap=est_sell["vwap"],
+                depth_covered=est_buy["depth_covered"] and est_sell["depth_covered"],
+                depth_buy=buy_lv[:5], depth_sell=sell_lv[:5])
 
 
 def live_price(symbol):
-    q = quote_now(front(name_of(symbol))["instrument_key"])
-    return dict(price=(q["bid"] + q["ask"]) / 2 if q["bid"] and q["ask"] else q["price"], bid=q["bid"], ask=q["ask"], time=q["time"])
+    spec = contract_specs(name_of(symbol))
+    q = quote_now(spec["instrument_key"], spec["lot_size"])
+    return dict(price=(q["bid"] + q["ask"]) / 2 if q["bid"] and q["ask"] else q["price"],
+                bid=q["bid"], ask=q["ask"], time=q["time"],
+                depth_buy=q.get("depth_buy", []), depth_sell=q.get("depth_sell", []))
+
+
+# ---------------------------------------------------------------- account, funds, orders, trades, positions (read-only)
+def _symbol_lookup():
+    """Map instrument_key -> spec dict from MCX_instruments.json for enriching Upstox orders/positions."""
+    path = STORE / "MCX_instruments.json"
+    if not path.exists():
+        return {}
+    try:
+        return {x["instrument_key"]: x for x in json.loads(path.read_text()) if x.get("instrument_key")}
+    except Exception:
+        return {}
+
+
+def funds():
+    """Live Upstox account funds and margin (commodity & equity). Requires daily OAuth login token."""
+    d = _get("/v2/user/get-funds-and-margin").get("data") or {}
+    def norm(x):
+        x = x or {}
+        return dict(
+            available_margin=float(x.get("available_margin") or 0.0),
+            used_margin=float(x.get("used_margin") or 0.0),
+            payin_amount=float(x.get("payin_amount") or 0.0),
+            span_margin=float(x.get("span_margin") or 0.0),
+            exposure_margin=float(x.get("exposure_margin") or 0.0),
+            adhoc_margin=float(x.get("adhoc_margin") or 0.0),
+            notional_cash=float(x.get("notional_cash") or 0.0),
+        )
+    return dict(commodity=norm(d.get("commodity")), equity=norm(d.get("equity")))
+
+
+def orders():
+    """Today's Upstox order book (read-only)."""
+    rows = _get("/v2/order/retrieve-all").get("data") or []
+    sym_map = _symbol_lookup()
+    out = []
+    for r in rows:
+        ikey = r.get("instrument_token") or ""
+        meta = sym_map.get(ikey) or {}
+        ls = int(float(meta.get("lot_size") or 1) or 1)
+        qty = int(r.get("quantity") or 0)
+        filled = int(r.get("filled_quantity") or 0)
+        out.append(dict(
+            order_id=r.get("order_id"),
+            exchange=r.get("exchange"),
+            trading_symbol=r.get("trading_symbol") or r.get("tradingsymbol"),
+            instrument_token=ikey,
+            underlying=meta.get("underlying_symbol") or "",
+            transaction_type=r.get("transaction_type"),
+            order_type=r.get("order_type"),
+            product=r.get("product"),
+            quantity=qty,
+            lots=(qty / ls) if ls else qty,
+            filled_quantity=filled,
+            filled_lots=(filled / ls) if ls else filled,
+            pending_quantity=int(r.get("pending_quantity") or 0),
+            price=float(r.get("price") or 0.0),
+            trigger_price=float(r.get("trigger_price") or 0.0),
+            average_price=float(r.get("average_price") or 0.0),
+            status=r.get("status"),
+            status_message=r.get("status_message") or r.get("status_message_raw") or "",
+            order_timestamp=r.get("order_timestamp"),
+            exchange_timestamp=r.get("exchange_timestamp"),
+            tag=r.get("tag"),
+        ))
+    return out
+
+
+def order_history(order_id):
+    """Status history / fill trail for one Upstox order_id."""
+    return _get("/v2/order/history", {"order_id": order_id}).get("data") or []
+
+
+def trades():
+    """Today's executed trades from Upstox (includes exact execution average_price)."""
+    rows = _get("/v2/order/trades/get-trades-for-day").get("data") or []
+    sym_map = _symbol_lookup()
+    out = []
+    for r in rows:
+        ikey = r.get("instrument_token") or ""
+        meta = sym_map.get(ikey) or {}
+        ls = int(float(meta.get("lot_size") or 1) or 1)
+        qty = int(r.get("quantity") or 0)
+        out.append(dict(
+            trade_id=r.get("trade_id"),
+            order_id=r.get("order_id"),
+            exchange=r.get("exchange"),
+            trading_symbol=r.get("trading_symbol") or r.get("tradingsymbol"),
+            instrument_token=ikey,
+            underlying=meta.get("underlying_symbol") or "",
+            transaction_type=r.get("transaction_type"),
+            order_type=r.get("order_type"),
+            product=r.get("product"),
+            quantity=qty,
+            lots=(qty / ls) if ls else qty,
+            average_price=float(r.get("average_price") or 0.0),
+            order_timestamp=r.get("order_timestamp"),
+            exchange_timestamp=r.get("exchange_timestamp"),
+        ))
+    return out
+
+
+def positions():
+    """Open and day positions from Upstox portfolio."""
+    rows = _get("/v2/portfolio/short-term-positions").get("data") or []
+    sym_map = _symbol_lookup()
+    out = []
+    for r in rows:
+        ikey = r.get("instrument_token") or ""
+        meta = sym_map.get(ikey) or {}
+        ls = int(float(meta.get("lot_size") or 1) or 1)
+        qty = int(r.get("quantity") or 0)
+        out.append(dict(
+            exchange=r.get("exchange"),
+            trading_symbol=r.get("trading_symbol") or r.get("tradingsymbol"),
+            instrument_token=ikey,
+            underlying=meta.get("underlying_symbol") or "",
+            product=r.get("product"),
+            quantity=qty,
+            lots=(qty / ls) if ls else qty,
+            multiplier=float(r.get("multiplier") or meta.get("qty_multiplier") or 1.0),
+            average_price=float(r.get("average_price") or 0.0),
+            last_price=float(r.get("last_price") or 0.0),
+            buy_price=float(r.get("buy_price") or 0.0),
+            sell_price=float(r.get("sell_price") or 0.0),
+            unrealised=float(r.get("unrealised") or 0.0),
+            realised=float(r.get("realised") or 0.0),
+            pnl=float(r.get("pnl") or 0.0),
+            value=float(r.get("value") or 0.0),
+        ))
+    return out
 
 
 # ---------------------------------------------------------------- live stream: Upstox Market Data Feed V3 (websocket, push)
@@ -514,8 +900,9 @@ class UpstoxStream:
         self.quotes = deque(maxlen=40000)  # (arrival time, bid, ask) when the quote changed
         self.ltps = deque(maxlen=40000)    # (arrival time, last traded price) on every message
         self.bid = self.ask = self.last = self.last_qty = float("nan")
+        self.depth_buy, self.depth_sell = [], []  # [(price, lots), ...] up to 5 levels from Upstox Market Level
         self.last_side, self.last_msg, self.ltt = "", 0.0, 0.0
-        self.day, self.contract, self.key, self.lot_size = None, "", None, 1.0
+        self.day, self.contract, self.key, self.lot_size, self.qty_multiplier = None, "", None, 1.0, 1.0
         self.n_msgs = self.n_trades = self.n_quotes = 0
         self.started, self.own_error, self.record = time.time(), "", False
         self.listeners = []
@@ -528,9 +915,10 @@ class UpstoxStream:
     def resolve(self):
         """Look up the front-month contract (cached instrument list). Returns True when it worked."""
         try:
-            fr = front(self.underlying)
-            self.key, self.contract = fr["instrument_key"], fr["trading_symbol"]
-            self.lot_size = float(fr.get("lot_size") or 1) or 1.0  # the feed's trade quantity is in these units
+            sp = contract_specs(self.underlying)
+            self.key, self.contract = sp["instrument_key"], sp["trading_symbol"]
+            self.lot_size = float(sp["lot_size"] or 1) or 1.0  # the feed's trade quantity is in these units
+            self.qty_multiplier = float(sp["qty_multiplier"] or 1) or 1.0
             return True
         except Exception as e:
             self.own_error = f"contract lookup: {e}"[:200]
@@ -562,6 +950,18 @@ class UpstoxStream:
             ff = f.fullFeed.marketFF
             lt = ff.ltpc if f.HasField("fullFeed") else f.ltpc
             qs = ff.marketLevel.bidAskQuote
+            buy_lv, sell_lv = [], []
+            for q_lvl in qs:
+                bp, bq = float(getattr(q_lvl, "bidP", 0) or 0), float(getattr(q_lvl, "bidQ", 0) or 0)
+                ap, aq = float(getattr(q_lvl, "askP", 0) or 0), float(getattr(q_lvl, "askQ", 0) or 0)
+                if bp > 0 and bq > 0:
+                    buy_lv.append((bp, bq / self.lot_size if (self.lot_size > 1 and bq >= self.lot_size) else bq))
+                if ap > 0 and aq > 0:
+                    sell_lv.append((ap, aq / self.lot_size if (self.lot_size > 1 and aq >= self.lot_size) else aq))
+            if buy_lv:
+                self.depth_buy = buy_lv
+            if sell_lv:
+                self.depth_sell = sell_lv
             bid = qs[0].bidP if len(qs) and qs[0].bidP else float("nan")
             ask = qs[0].askP if len(qs) and qs[0].askP else float("nan")
             if (bid, ask) != (self.bid, self.ask) and bid == bid:
@@ -663,6 +1063,11 @@ class UpstoxStream:
         if len(rows) > max_points:
             rows = rows[::len(rows) // max_points + 1]
         return pd.DataFrame(rows, columns=["time", "ltp"]).assign(time=lambda d: pd.to_datetime(d["time"], unit="s"))
+
+    def estimate_fill(self, side, lots=1.0):
+        """Expected VWAP fill and slippage from live multi-level Upstox depth."""
+        px = self.mid if self.mid == self.mid else self.last
+        return estimate_depth_fill(self.depth_buy, self.depth_sell, side, lots, px)
 
     def tape(self, n=10):
         rows = list(self.trades)[-n:][::-1]
