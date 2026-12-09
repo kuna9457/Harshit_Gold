@@ -71,6 +71,9 @@ def factor_inputs(raw, index, p):
         yoy.index = yoy.index + pd.Timedelta(days=int(p["cpi_lag_days"]))
         out["cpi"] = align(yoy, index)
 
+    for key in ("cftc", "gvz"):
+        if key in raw:
+            out[key] = align(raw[key], index, lag(key))
     for key in ("gold_etf", "bond_flow"):
         if key in raw:
             out[key] = align(_flow(raw[key], key, int(p["flow_window"])), index, lag(key))
@@ -136,9 +139,14 @@ def build_features(gold, raw, p):
     df["atr_expanding"], df["vol_expanding"] = atr_up, vol_up
     df["sig_tech"] = p["dir_tech"] * to_signal(z, **shape) * (1 + atr_up + vol_up) / 3
 
+    # Price trend: average of the 1, 3 and 12 month returns.
+    mom = sum(df["Close"].pct_change(n, fill_method=None) for n in (21, 63, 252)) / 3 * 100
+    z = normalise(mom, int(p["win_momentum"]), "zscore")
+    df["raw_momentum"], df["z_momentum"], df["sig_momentum"] = mom, z, p["dir_momentum"] * to_signal(z, **shape)
+
     inputs = factor_inputs(raw, df.index, p)
     for key in FACTORS:
-        if key == "tech":
+        if key in ("tech", "momentum"):
             continue
         if key not in inputs:
             df[f"raw_{key}"] = df[f"z_{key}"] = df[f"sig_{key}"] = np.nan
@@ -171,6 +179,29 @@ def risk_distances(p, atr):
         tp = min(tp, float(p["max_tp_points"]))
     ok = not (p.get("max_sl_points") and sl > float(p["max_sl_points"]))
     return sl, tp, ok
+
+
+def risk_brake(p, losses_in_row, equity, peak, day):
+    """(size multiplier, reasons) from the risk brakes for an entry on `day`. 1.0 = full size, 0 = no entry."""
+    mult, why = 1.0, []
+    if p.get("use_streak_brake") and losses_in_row >= int(p["streak_n"]):
+        mult *= p["streak_mult"]
+        why.append(f"{losses_in_row} losses in a row: size x{p['streak_mult']:g}")
+    if p.get("use_dd_brake") and peak > 0:
+        dd = (1 - equity / peak) * 100
+        if p.get("dd_stop_pct") and dd >= p["dd_stop_pct"]:
+            mult = 0.0
+            why.append(f"drawdown {dd:.1f}% >= {p['dd_stop_pct']:g}%: no new trades")
+        elif dd >= p["dd_cut_pct"]:
+            mult *= p["dd_cut_mult"]
+            why.append(f"drawdown {dd:.1f}%: size x{p['dd_cut_mult']:g}")
+    if p.get("use_event_rule"):
+        from .events import on
+        hit = [e for e in on(day) if e in p.get("event_types", "FOMC+CPI+NFP").split("+")]
+        if hit:
+            mult *= p["event_mult"]
+            why.append(f"{'/'.join(hit)} day: size x{p['event_mult']:g}")
+    return mult, why
 
 
 def weight(p, key):

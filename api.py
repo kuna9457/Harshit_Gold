@@ -580,7 +580,7 @@ def backtest(body: dict = Body(...)):
 # ---------------------------------------------------------------- macro and correlation view (information only)
 @app.get("/api/macro", dependencies=[Depends(auth)])
 def macro_view(settings: str = "__startup__", market: str = "MCX", basis: str = "change", horizon: int = 1,
-               years: int = 5, window: int = 60):
+               years: int = 5, window: int = 60, off: str = ""):
     if market not in MARKETS or basis not in ("change", "level") or horizon not in (1, 5, 21) or window not in (60, 120, 252):
         raise HTTPException(400, "Unknown option")
     if settings == "__running__":
@@ -590,6 +590,8 @@ def macro_view(settings: str = "__startup__", market: str = "MCX", basis: str = 
         p = {**DEFAULT_PARAMS, **{k: v for k, v in sess["params"].items() if k in DEFAULT_PARAMS}}
     else:
         p = _full(store.load_settings() if settings == "__startup__" else _named(settings))["params"]
+
+    unticked = sorted(k for k in off.split(",") if k in macro.PRESSURE)
 
     def build():
         gold, raw = _market(market)
@@ -604,10 +606,10 @@ def macro_view(settings: str = "__startup__", market: str = "MCX", basis: str = 
         extra, errors = macro.extra_series()
         return dict(start=start, end=end, day=day, score=score, updating=info["updating"], categories=CATEGORY_ORDER,
                     inputs=macro.inputs_table(raw, status), factors=factors, correlation=corr, rolling=rolling,
-                    pressure=macro.pressure(gold, raw, p, extra, market), extra_errors=errors,
+                    pressure=macro.pressure(gold, raw, p, extra, market, unticked), extra_errors=errors,
                     entry=p["entry_threshold"])
 
-    key = "macro|" + "|".join(map(str, (market, basis, horizon, years, window, sorted(p.items()))))
+    key = "macro|" + "|".join(map(str, (market, basis, horizon, years, window, unticked, sorted(p.items()))))
     out = cached(key, 120, build)
     if "error" in out:
         _CACHE.pop(key, None)

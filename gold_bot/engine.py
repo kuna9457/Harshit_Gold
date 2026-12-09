@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from .config import COST_PRESETS, DEFAULT_PARAMS, FACTORS
-from .features import add_hmm, build_features, regime_gate, risk_distances
+from .features import add_hmm, build_features, regime_gate, risk_brake, risk_distances
 
 ZERO_COSTS = COST_PRESETS["No charges (gross)"]
 FULL_SIZE_SCORE = 0.5  # with scale_by_score on, a |score| of this or more trades full quantity
@@ -49,6 +49,8 @@ def _simulate(feat, p, c, capital):
         return px * q * pct / 100 + q / c["lot_size"] * c["commission_per_lot"] + c["fixed_per_order"]
 
     cash, qty, cooldown = float(capital), 0.0, 0
+    streak, peak = 0, float(capital)  # losses in a row and the equity peak, for the risk brakes
+    deployed = float(p.get("deployed_capital") or 0)
     entry_px = sl = tp = risk_amt = 0.0
     entry_i, entry_cost, fin_cost, total_cost = 0, 0.0, 0.0, 0.0
     want_exit, want_dir, want_score, want_mult, want_reg, want_hst = False, 0, 0.0, 1.0, "", ""
@@ -57,7 +59,7 @@ def _simulate(feat, p, c, capital):
     equity[0] = cash
 
     def close(i, px, reason):
-        nonlocal cash, qty, total_cost
+        nonlocal cash, qty, total_cost, streak
         side = -1 if qty > 0 else 1
         fpx = fill(px, side)
         q = abs(qty)
@@ -72,6 +74,7 @@ def _simulate(feat, p, c, capital):
             charges=gross - net, net_pnl=net, r_multiple=net / risk_amt if risk_amt > 0 else np.nan,
             regime=entry_reg, hmm_state=entry_hst, size_mult=entry_mult))
         qty = 0.0
+        streak = streak + 1 if net < 0 else 0
 
     trades_open_px = [0.0]
     for i in range(1, n):
@@ -89,8 +92,11 @@ def _simulate(feat, p, c, capital):
         if want_dir != 0 and qty == 0 and cash > 0 and ATR[i - 1] > 0:
             stop_dist, tp_dist, sl_ok = risk_distances(p, ATR[i - 1])
             fpx = fill(O[i], want_dir)
-            q = cash * p["risk_pct"] / 100 / stop_dist if p["sizing_mode"] == "risk" else cash * p["alloc_pct"] / 100 / fpx
+            base = deployed or cash
+            q = base * p["risk_pct"] / 100 / stop_dist if p["sizing_mode"] == "risk" else base * p["alloc_pct"] / 100 / fpx
             q = min(q, cash * p["max_leverage"] / fpx)
+            bm = risk_brake(p, streak, cash, peak, idx[i])[0]
+            q *= bm
             if p["scale_by_score"]:
                 q *= min(1.0, abs(want_score) / FULL_SIZE_SCORE)
             q *= want_mult
@@ -100,7 +106,7 @@ def _simulate(feat, p, c, capital):
             if lot:
                 q = np.floor(q / lot + 1e-9) * lot
                 if p.get("fixed_lots"):  # Gold MCX live "size by lots": always this many lots (filters can still block a trade)
-                    q = float(p["fixed_lots"]) * lot if want_mult > 0 else 0.0
+                    q = np.floor(float(p["fixed_lots"]) * bm + 1e-9) * lot if want_mult > 0 and sl_ok else 0.0
             if q > 0:
                 qty, entry_px, entry_i, fin_cost = want_dir * q, fpx, i, 0.0
                 entry_mult, entry_reg, entry_hst = want_mult, want_reg, want_hst
@@ -127,6 +133,7 @@ def _simulate(feat, p, c, capital):
 
         # 4. mark to market
         equity[i] = cash + qty * (C[i] - entry_px)
+        peak = max(peak, equity[i])
         notional[i] = abs(qty) * C[i]
 
         # 5. decide on the close, act on the next open

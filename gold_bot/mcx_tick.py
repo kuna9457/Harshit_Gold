@@ -140,19 +140,33 @@ def _equity(sess):
     return sess["capital"] + sum(t["net_pnl"] for t in sess["live"]["trades"])
 
 
+def brake(sess, p, now):
+    """Risk brakes on the paper account: (size multiplier, reasons)."""
+    tr = sess["live"]["trades"]
+    streak = 0
+    for t in reversed(tr):
+        if t["net_pnl"] >= 0:
+            break
+        streak += 1
+    eq = sess["capital"] + np.cumsum([0.0] + [t["net_pnl"] for t in tr])
+    return features.risk_brake(p, streak, float(eq[-1]), float(eq.max()), (now + upstox.IST).normalize())
+
+
 def size(sess, p, fill, atr, mult=1.0):
     lot = p["lot_units"]
     if p.get("fixed_lots"):
-        return float(p["fixed_lots"]) * lot
+        return float(np.floor(float(p["fixed_lots"]) * mult + 1e-9)) * lot  # a brake below 1 lot skips
     eq = _equity(sess)
-    q = eq * p["risk_pct"] / 100 / max(p["sl_atr_mult"] * atr, 1e-9) if p["sizing_mode"] == "risk" else eq * p["alloc_pct"] / 100 / fill
+    base = float(p.get("deployed_capital") or 0) or eq
+    q = base * p["risk_pct"] / 100 / max(p["sl_atr_mult"] * atr, 1e-9) if p["sizing_mode"] == "risk" else base * p["alloc_pct"] / 100 / fill
     q = min(q, eq * p["max_leverage"] / fill) * mult
     return float(np.floor(q / lot + 1e-9) * lot)
 
 
 def open_trade(sess, p, side, price, bid, ask, atr, sc, now, stream=None):
     est_fill = _fill(sess["costs"], price, bid, ask, side, stream=stream, lots=1.0)
-    q = size(sess, p, est_fill, atr)
+    mult, cut = brake(sess, p, now)
+    q = size(sess, p, est_fill, atr, mult)
     if q <= 0:
         return None
     lots = q / p["lot_units"]
@@ -165,7 +179,7 @@ def open_trade(sess, p, side, price, bid, ask, atr, sc, now, stream=None):
                signal_day=f"{sc['signal_day']:%Y-%m-%d}", factors=sc["factors"], atr_expanding=sc["atr_expanding"],
                vol_expanding=sc["vol_expanding"], best=float(price), worst=float(price),
                fill_source=fill_source, entry_slippage_bps=slip_bps)
-    pos["why"] = _why(p, sc, side)
+    pos["why"] = _why(p, sc, side) + ("; " + "; ".join(cut) if cut else "")
     sess["live"]["position"] = pos
     day = f"{(now + upstox.IST):%Y-%m-%d}"
     n = sess["live"]["entries"]
@@ -217,6 +231,9 @@ def entry_blocks(sess, p, rules, now, signal_day, atr=None):
         left = rules["reentry_minutes"] * 60 - (now - pd.Timestamp(st["last_exit"])).total_seconds()
         if left > 0:
             out.append(f"waiting {left / 60:.0f} min after the last exit")
+    m, cut = brake(sess, p, now)
+    if m <= 0:
+        out.append("risk brake: " + "; ".join(cut))
     if st.get("manual_block") == f"{signal_day:%Y-%m-%d}":
         out.append("closed by hand on this signal: no new entry until the next daily signal")
     n = st["entries"]

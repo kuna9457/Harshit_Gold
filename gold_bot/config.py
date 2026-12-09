@@ -9,8 +9,9 @@ adding a factor or a parameter here is enough for it to show up in the UI and in
 # ---------------------------------------------------------
 TICK = "Tick by tick"
 DAILY = "Daily (end of day)"
+WEEKLY = "Weekly (lagged release)"
 MONTHLY = "Monthly (lagged release)"
-CATEGORY_ORDER = [TICK, DAILY, MONTHLY]
+CATEGORY_ORDER = [TICK, DAILY, WEEKLY, MONTHLY]
 
 # ---------------------------------------------------------
 # 2. RAW DATA INPUTS
@@ -75,6 +76,16 @@ DATA_INPUTS = {
         note="PROXY: money flow into Treasury ETFs from price x volume. Drop real flow data in "
              "data/overrides/bond_flow.csv (date,value) to replace it.",
     ),
+    "cftc": dict(
+        label="CFTC positioning: managed money net long, gold futures", category=WEEKLY, source="CFTC (Commitments of Traders)",
+        native="Weekly: Tuesday's positions, published Friday", lag_days=3, proxy=False,
+        note="Hedge funds' (managed money) longs minus shorts as % of open interest, COMEX gold. High = crowded long.",
+    ),
+    "gvz": dict(
+        label="Gold volatility index (GVZ)", category=TICK, source="Yahoo Finance (^GVZ)",
+        native="Tick / streaming", lag_days=0, proxy=True,
+        note="CBOE implied volatility of GLD options (from 2008). Stand-in for options data; no free skew history.",
+    ),
 }
 
 # ---------------------------------------------------------
@@ -116,6 +127,21 @@ FACTORS = {
         label="Gold ETF activity and flow", inputs=["gold_etf"], category=DAILY, direction=+1, weight=5, window=60,
         logic="Money flow into GLD over the flow lookback. Inflow = investment demand = bullish gold.",
     ),
+    # Added Dec 2026. Off by default (on=False): tick them in 'Include in backtest' after testing.
+    "momentum": dict(
+        label="Price trend (1, 3 and 12 month momentum)", inputs=["gold"], category=TICK, direction=+1, weight=5, window=252,
+        on=False, logic="Average of gold's 21, 63 and 252 day returns, normalised. Gold rising over months = bullish.",
+    ),
+    "cftc": dict(
+        label="CFTC positioning (hedge funds)", inputs=["cftc"], category=WEEKLY, direction=-1, weight=5, window=156,
+        on=False, logic="Managed money net long as % of open interest. Contrarian by default: very crowded long = bearish "
+                        "(little buying left). Lookback is in trading days.",
+    ),
+    "gvz": dict(
+        label="Gold volatility index (GVZ)", inputs=["gvz"], category=TICK, direction=-1, weight=5, window=60,
+        on=False, logic="Implied volatility of gold options, normalised. Fear / panic high = bearish by default; "
+                        "check the direction on the Macro page, it changes between periods.",
+    ),
 }
 
 # ---------------------------------------------------------
@@ -128,12 +154,13 @@ def _p(group, label, kind, default, lo=None, hi=None, step=None, choices=None, s
 
 G_WEIGHT, G_DIR, G_FEAT, G_TECH, G_MACRO = "Factor scores (0-10)", "Factor direction", "Feature engineering", "ATR / Volume / Z-score", "Macro and flow inputs"
 G_SIGNAL, G_RISK, G_SIZE = "Entry and exit", "Risk management", "Position sizing"
+G_BRAKE = "Risk brakes (loss streak, drawdown, events)"
 G_REGIME = "Regime filter (Phase 1, rule based)"
 G_HMM = "HMM gate (Phase 2b, needs a trained HMM)"
 G_INCLUDE = "Include in backtest (tick to use)"
 G_VOLUME = "Volume filter (RVOL z-score + dry-up)"
 G_TF = "Timeframes (multi-horizon, Binance tabs)"
-GROUP_ORDER = [G_INCLUDE, G_WEIGHT, G_DIR, G_FEAT, G_TECH, G_MACRO, G_SIGNAL, G_RISK, G_SIZE, G_VOLUME, G_TF, G_REGIME, G_HMM]
+GROUP_ORDER = [G_INCLUDE, G_WEIGHT, G_DIR, G_FEAT, G_TECH, G_MACRO, G_SIGNAL, G_RISK, G_BRAKE, G_SIZE, G_VOLUME, G_TF, G_REGIME, G_HMM]
 
 # Timeframes of the multi-horizon bot. The fastest ticked one is the trading timeframe.
 TIMEFRAMES = {
@@ -147,7 +174,7 @@ PARAMS = {}
 # Tick boxes: which parts of the strategy take part in the run. Unticked factor = left out of the score
 # (same as a score of 0, but the slider value is kept for when it is ticked again).
 for _k, _f in FACTORS.items():
-    PARAMS[f"inc_{_k}"] = _p(G_INCLUDE, _f["label"], "bool", True,
+    PARAMS[f"inc_{_k}"] = _p(G_INCLUDE, _f["label"], "bool", _f.get("on", True),
                              help="Untick to leave this factor out of the final score.")
 PARAMS["use_rvol"] = _p(G_INCLUDE, "Volume filter: RVOL z-score spike", "bool", True,
                         help="Volume far above normal = a big player is active. Settings in the 'Volume filter' group.")
@@ -218,7 +245,26 @@ PARAMS.update({
 
     "sizing_mode": _p(G_SIZE, "Sizing method", "choice", "risk", choices=["risk", "allocation"],
                       help="risk: Qty = risk per trade / stop distance. allocation: fixed share of equity (1.0 = same exposure as buy and hold)."),
-    "risk_pct": _p(G_SIZE, "Risk per trade (% of equity)", "float", 2.0, 0.1, 10.0, 0.1),
+    "risk_pct": _p(G_SIZE, "Risk per trade (% of equity, or of deployed capital)", "float", 2.0, 0.1, 10.0, 0.1),
+    "deployed_capital": _p(G_SIZE, "Capital deployed for the bot (Rs, 0 = whole account)", "float", 0.0, 0.0, 1e9, 10000.0, sweep=False,
+                           help="Risk % and allocation % are taken from this fixed amount instead of the whole account, "
+                                "e.g. 500000 of a 2000000 account. 0 = use the account equity (with its P&L). "
+                                "The leverage cap still uses the real account."),
+
+    "use_streak_brake": _p(G_BRAKE, "Cut size after a losing streak", "bool", False),
+    "streak_n": _p(G_BRAKE, "Losing streak: after this many losses in a row", "int", 3, 2, 10, 1),
+    "streak_mult": _p(G_BRAKE, "Losing streak: size multiplier", "float", 0.5, 0.0, 1.0, 0.05,
+                      help="Applies until the next winning trade. 0 = no new trades (never resumes in a backtest, so keep above 0)."),
+    "use_dd_brake": _p(G_BRAKE, "Cut size in a drawdown", "bool", False),
+    "dd_cut_pct": _p(G_BRAKE, "Drawdown: cut size when below the peak by (%)", "float", 10.0, 2.0, 50.0, 1.0),
+    "dd_cut_mult": _p(G_BRAKE, "Drawdown: size multiplier", "float", 0.5, 0.0, 1.0, 0.05),
+    "dd_stop_pct": _p(G_BRAKE, "Drawdown: no new trades below the peak by (%, 0 = never)", "float", 0.0, 0.0, 80.0, 1.0,
+                      help="A full stop never resumes in a backtest (no trades = no recovery), so 0 is the default."),
+    "use_event_rule": _p(G_BRAKE, "Smaller size on US event days (FOMC, CPI, jobs)", "bool", False,
+                         help="Entry day is a Fed decision, CPI release or jobs report day. FOMC dates from 2020 only; "
+                              "CPI dates are approximate. Edit data/events.csv to add or fix dates."),
+    "event_mult": _p(G_BRAKE, "Event day: size multiplier (0 = no entry)", "float", 0.5, 0.0, 1.0, 0.05),
+    "event_types": _p(G_BRAKE, "Event days that count", "choice", "FOMC+CPI+NFP", choices=["FOMC+CPI+NFP", "FOMC+CPI", "FOMC"]),
     "alloc_pct": _p(G_SIZE, "Allocation (% of equity)", "float", 100.0, 10.0, 500.0, 10.0),
     "max_leverage": _p(G_SIZE, "Maximum leverage (x equity)", "float", 2.0, 0.5, 20.0, 0.5,
                        help="Caps position notional. Risk sizing with a tight stop can ask for more than this."),

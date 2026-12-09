@@ -651,10 +651,11 @@ def _lots_now(p, f, price, equity):
     if p.get("fixed_lots"):
         return int(p["fixed_lots"])
     atr = float(f["ATR"].dropna().iloc[-1])
+    base = float(p.get("deployed_capital") or 0) or equity
     if p["sizing_mode"] == "allocation":
-        units = equity * p["alloc_pct"] / 100 / price
+        units = base * p["alloc_pct"] / 100 / price
     else:
-        units = equity * p["risk_pct"] / 100 / max(p["sl_atr_mult"] * atr, 1e-9)
+        units = base * p["risk_pct"] / 100 / max(p["sl_atr_mult"] * atr, 1e-9)
     return int(min(units, equity * p["max_leverage"] / price) // lot)
 
 

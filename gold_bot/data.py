@@ -141,6 +141,20 @@ def _override(name):
                      index=pd.to_datetime(df["date"]), name="value").dropna().sort_index()
 
 
+def _cftc():
+    """Managed money long, short and open interest in COMEX gold (CFTC disaggregated futures only, from 2006)."""
+    url = ("https://publicreporting.cftc.gov/resource/72hh-3qpy.json?$select=report_date_as_yyyy_mm_dd,"
+           "m_money_positions_long_all,m_money_positions_short_all,open_interest_all"
+           "&$where=cftc_contract_market_code='088691'&$order=report_date_as_yyyy_mm_dd&$limit=50000")
+    df = pd.DataFrame(requests.get(url, headers=_UA, timeout=60).json())
+    df.index = pd.to_datetime(df.pop("report_date_as_yyyy_mm_dd")).dt.normalize()
+    df = df.apply(pd.to_numeric, errors="coerce")
+    v = (df["m_money_positions_long_all"] - df["m_money_positions_short_all"]) / df["open_interest_all"] * 100
+    out = v.rename("value").to_frame().dropna()
+    out.index.name = "Date"
+    return out[~out.index.duplicated(keep="last")]
+
+
 # ---------------------------------------------------------
 # Everything at once
 # ---------------------------------------------------------
@@ -165,6 +179,8 @@ def load_all(refresh=False):
     # CPI changes once a month and the BLS open API allows 25 calls a day, so refresh it weekly at most.
     add("cpi", lambda: _cached("bls_cpi", _bls_cpi, False, 24 * 7)["value"])
     # Volume filter: GLD shares traded (no futures roll effect).
+    add("cftc", lambda: _cached("cftc_gold_mm", _cftc, refresh, 24)["value"])
+    add("gvz", lambda: yahoo("^GVZ", refresh)["Close"])
     add("gld_volume", lambda: yahoo("GLD", refresh)["Volume"].replace(0, np.nan).dropna())
 
     def etf_flow(name, symbols):
