@@ -45,7 +45,9 @@ Reply with JSON only."""
 # ---------------------------------------------------------------- config / budget
 def cfg():
     e = os.environ.get
-    return dict(key=(e("OPENROUTER_API_KEY") or "").strip(), fast=e("AI_MODEL_FAST") or "anthropic/claude-haiku-5.5",
+    local = (e("AI_PROVIDER") or "openrouter").lower() == "ollama"
+    return dict(local=local, base=(e("AI_BASE_URL") or "http://127.0.0.1:11434").rstrip("/"),
+                key=(e("OPENROUTER_API_KEY") or "").strip(), fast=e("AI_MODEL_FAST") or "anthropic/claude-haiku-5.5",
                 deep=e("AI_MODEL_DEEP") or "deepseek/deepseek-v3.2", budget=float(e("AI_DAILY_BUDGET_USD") or 1.0),
                 live_minutes=float(e("AI_LIVE_MINUTES") or 30), on=(e("AI_WATCH") or "1") != "0")
 
@@ -92,6 +94,8 @@ def spent_today():
 def ask(task, data, deep=False, max_tokens=1500):
     """One OpenRouter call that must return a JSON object. Returns (dict, error)."""
     c = cfg()
+    if c["local"]:
+        return _ask_local(c, task, data, deep, max_tokens)
     if not c["key"]:
         return None, "OPENROUTER_API_KEY is not set"
     if spent_today() >= c["budget"]:
@@ -135,6 +139,40 @@ def ask(task, data, deep=False, max_tokens=1500):
             err = f"bad reply: {e}"
         except requests.RequestException as e:
             err = journal.mask(f"{type(e).__name__}: {e}")[:200]
+    return None, err
+
+
+def _parse(text):
+    text = (text or "").strip()
+    if text.startswith("```"):
+        text = text.strip("`").split("\n", 1)[1].rsplit("```", 1)[0]
+    return json.loads(text[text.find("{"):text.rfind("}") + 1])
+
+
+def _ask_local(c, task, data, deep, max_tokens):
+    """Same contract as ask(), on a local Ollama model (free, runs on this PC's GPU)."""
+    model = c["deep"] if deep else c["fast"]
+    body = dict(model=model, stream=False, format="json", think=False,
+                options=dict(temperature=0.2, num_ctx=int(os.environ.get("AI_NUM_CTX") or 16384),
+                             num_predict=max_tokens * (2 if deep else 1)),
+                messages=[{"role": "system", "content": ROLE},
+                          {"role": "user", "content": task + "\n\nDATA:\n" + json.dumps(data, default=str)[:40000]}])
+    err = ""
+    for attempt in range(2):
+        t0 = time.time()
+        try:
+            r = requests.post(c["base"] + "/api/chat", json=body, timeout=600)
+            r.raise_for_status()
+            j = r.json()
+            _save("ai_usage", dict(model=f"local:{model}", task=task[:80], tokens_in=j.get("prompt_eval_count"),
+                                   tokens_out=j.get("eval_count"), cost=0.0, seconds=round(time.time() - t0, 1)))
+            out = _parse((j.get("message") or {}).get("content"))
+            STATE["last_call"] = _now()
+            return dict(out, _model=f"local:{model}"), ""
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
+            err = f"bad reply from local {model}: {e}"
+        except requests.RequestException as e:
+            err = f"local model not reachable at {c['base']} (is Ollama running?): {type(e).__name__}"
     return None, err
 
 
@@ -361,7 +399,7 @@ def _loop():
     while True:
         try:
             c = cfg()
-            if c["on"] and c["key"]:
+            if c["on"] and (c["key"] or c["local"]):
                 now = pd.Timestamp.now(tz="UTC").tz_localize(None)
                 sess = _session()
                 if market_open(now):
@@ -390,7 +428,7 @@ def ensure():
 
 def status():
     c = cfg()
-    return dict(on=c["on"], configured=bool(c["key"]), model_fast=c["fast"], model_deep=c["deep"], budget_usd=c["budget"],
+    return dict(on=c["on"], configured=bool(c["key"]) or c["local"], provider="ollama (local)" if c["local"] else "openrouter", model_fast=c["fast"], model_deep=c["deep"], budget_usd=c["budget"],
                 spent_today_usd=round(spent_today(), 4), live_minutes=c["live_minutes"], last_call=STATE["last_call"],
                 research_running=research_running(), error=STATE["error"])
 
@@ -413,6 +451,12 @@ def reject(pid):
     if rows:
         _save("ai_proposals", dict(rows[0], status="rejected"))
 
+
+if __name__ == "__main__" and sys.argv[1:] == ["loop"]:
+    # Stand-alone watcher (e.g. on a PC with a local model). It only reads the bot's data and writes ai_* records;
+    # it never starts or touches the trader.
+    print("AI watcher running:", {k: v for k, v in status().items() if k != "error"}, flush=True)
+    _loop()
 
 if __name__ == "__main__" and sys.argv[1:] == ["research"]:
     try:
