@@ -45,8 +45,8 @@ Reply with JSON only."""
 # ---------------------------------------------------------------- config / budget
 def cfg():
     e = os.environ.get
-    return dict(key=(e("OPENROUTER_API_KEY") or "").strip(), fast=e("AI_MODEL_FAST") or "google/gemini-2.5-flash",
-                deep=e("AI_MODEL_DEEP") or "deepseek/deepseek-chat", budget=float(e("AI_DAILY_BUDGET_USD") or 1.0),
+    return dict(key=(e("OPENROUTER_API_KEY") or "").strip(), fast=e("AI_MODEL_FAST") or "anthropic/claude-haiku-5.5",
+                deep=e("AI_MODEL_DEEP") or "deepseek/deepseek-v3.2", budget=float(e("AI_DAILY_BUDGET_USD") or 1.0),
                 live_minutes=float(e("AI_LIVE_MINUTES") or 30), on=(e("AI_WATCH") or "1") != "0")
 
 
@@ -116,13 +116,19 @@ def ask(task, data, deep=False, max_tokens=1500):
             u = j.get("usage") or {}
             _save("ai_usage", dict(model=j.get("model", model), task=task[:80], tokens_in=u.get("prompt_tokens"),
                                    tokens_out=u.get("completion_tokens"), cost=u.get("cost"), seconds=round(time.time() - t0, 1)))
-            text = j["choices"][0]["message"]["content"].strip()
+            ch = (j.get("choices") or [{}])[0]
+            msg = ch.get("message") or {}
+            text = (msg.get("content") or msg.get("reasoning") or "").strip()
+            if not text or "{" not in text:  # empty reply (often cut off at max_tokens): retry with more room
+                err = f"empty reply from {j.get('model', model)} (finish: {ch.get('finish_reason')}, {j.get('error') or ''})"
+                body["max_tokens"] = int(body["max_tokens"] * 1.5)
+                continue
             if text.startswith("```"):
                 text = text.strip("`").split("\n", 1)[1].rsplit("```", 1)[0]
             out = json.loads(text[text.find("{"):text.rfind("}") + 1])
             STATE["last_call"] = _now()
             return dict(out, _model=j.get("model", model)), ""
-        except (ValueError, KeyError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
             err = f"bad reply: {e}"
         except requests.RequestException as e:
             err = journal.mask(f"{type(e).__name__}: {e}")[:200]
