@@ -97,8 +97,11 @@ def ask(task, data, deep=False, max_tokens=1500):
     if spent_today() >= c["budget"]:
         return None, f"daily AI budget of ${c['budget']:.2f} reached"
     model = c["deep"] if deep else c["fast"]
-    body = dict(model=model, max_tokens=max_tokens, temperature=0.2, response_format={"type": "json_object"},
-                usage={"include": True},
+    # Hidden "thinking" counts against max_tokens and can leave no room for the answer: off for quick checks,
+    # limited (with extra room) for the deep report.
+    reasoning = {"effort": "low"} if deep else {"enabled": False}
+    body = dict(model=model, max_tokens=max_tokens * (3 if deep else 1), temperature=0.2, response_format={"type": "json_object"},
+                usage={"include": True}, reasoning=reasoning,
                 messages=[{"role": "system", "content": ROLE},
                           {"role": "user", "content": task + "\n\nDATA:\n" + json.dumps(data, default=str)[:60000]}])
     err = ""
@@ -156,9 +159,9 @@ def snapshot(sess):
         underlying=sess.get("underlying"), capital=sess.get("capital"), rules=sess.get("rules"), params=keep,
         position=st.get("position"), entries=st.get("entries"), cooldown_until=st.get("cooldown_until"),
         closed_trades=st.get("trades", [])[-10:],
-        checks=recent("checks", 8, ["time_ist", "reason", "price", "verdict", "factors", "gates"]),
+        checks=recent("checks", 4, ["time_ist", "reason", "price", "verdict", "factors", "gates"]),
         signals=recent("signals", 5, ["time_ist", "score", "factors"]),
-        activity=recent("activity", 25, ["time_ist", "event", "level", "error", "reason"]))
+        activity=recent("activity", 15, ["time_ist", "event", "level", "error", "reason"]))
 
 
 def live_check(sess):
