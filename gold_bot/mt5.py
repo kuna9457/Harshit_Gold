@@ -337,7 +337,7 @@ class MT5Stream:
 
     def rate(self, seconds=10):
         cut = time.time() - seconds
-        return sum(1 for t, *_ in reversed(self.quotes) if t >= cut) / seconds
+        return sum(1 for t, *_ in list(self.quotes) if t >= cut) / seconds
 
     def recent_mid(self, seconds=300, max_points=600):
         cut = time.time() - seconds
