@@ -771,9 +771,43 @@ def broker_quote_details(underlying: str = "GOLDM", lots: int = 1):
                    errors={k: v for k, v in (("quote", q_err), ("margin", m_err), ("brokerage", b_err), ("slippage", s_err)) if v}))
 
 
+# ---------------------------------------------------------------- AI trader supervisor (advice only)
+@app.get("/api/ai", dependencies=[Depends(auth)])
+def ai_view(limit: int = 30):
+    from gold_bot import ai_watch as aw
+    return js(dict(status=aw.status(), reports=aw.read("ai_reports", 10), observations=aw.read("ai_observations", limit),
+                   reviews=aw.read("ai_trade_reviews", limit), proposals=aw.read("ai_proposals", 20),
+                   experiments=aw.read("ai_experiments", 200)))
+
+
+@app.post("/api/ai/run", dependencies=[Depends(auth), Depends(write_guard)])
+def ai_run(body: dict = Body(...)):
+    from gold_bot import ai_watch as aw
+    return {"message": aw.run_now(body.get("what", "live"))}
+
+
+@app.post("/api/ai/proposal/{pid}", dependencies=[Depends(auth), Depends(write_guard)])
+def ai_proposal(pid: str, body: dict = Body(...)):
+    from gold_bot import ai_watch as aw
+    if body.get("action") == "accept":
+        try:
+            name = aw.accept(pid)
+        except KeyError:
+            raise HTTPException(404, "No such proposal")
+        journal.activity("ai proposal accepted", proposal=pid, saved_as=name)
+        return {"saved_as": name}
+    aw.reject(pid)
+    return {"ok": True}
+
+
 # ---------------------------------------------------------------- startup: resume a running session
 @app.on_event("startup")
 def resume():
+    try:
+        from gold_bot import ai_watch
+        ai_watch.ensure()
+    except Exception as e:
+        journal.activity("ai watcher failed to start", "error", error=journal.mask(e)[:300])
     try:
         recorder.ensure()
     except Exception as e:
