@@ -152,7 +152,7 @@ def _parse(text):
 def _ask_local(c, task, data, deep, max_tokens):
     """Same contract as ask(), on a local Ollama model (free, runs on this PC's GPU)."""
     model = c["deep"] if deep else c["fast"]
-    body = dict(model=model, stream=False, format="json", think=False,
+    body = dict(model=model, stream=False, format="json", think=False, keep_alive=os.environ.get("AI_KEEP_ALIVE") or "1m",
                 options=dict(temperature=0.2, num_ctx=int(os.environ.get("AI_NUM_CTX") or 16384),
                              num_predict=max_tokens * (2 if deep else 1)),
                 messages=[{"role": "system", "content": ROLE},
@@ -411,7 +411,8 @@ def _loop():
                     if sess:
                         review_new_trades(sess)
                     key = _window_key(now + upstox.IST)
-                    if STATE["last_research_window"] != key and not research_running():
+                    if (os.environ.get("AI_NIGHT_RESEARCH") or "1") != "0" and STATE["last_research_window"] != key \
+                            and not research_running():
                         STATE["last_research_window"] = key
                         _start_research()
         except Exception as e:

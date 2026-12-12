@@ -217,7 +217,7 @@ def idea_thread():
                     STATE["last_idea"] = "AI: " + err
         except Exception as e:
             STATE["last_idea"] = f"idea error {type(e).__name__}: {e}"[:200]
-        time.sleep(int(os.environ.get("AI_LAB_IDEA_SECONDS") or 120))
+        time.sleep(int(os.environ.get("AI_LAB_IDEA_SECONDS") or 600))
 
 
 def _clean(ch):
@@ -267,7 +267,12 @@ def run():
             STATE["errors"] += 1
             r = dict(score=-9.0, valid=False, error=f"{type(e).__name__}: {e}"[:150])
         STATE["tests"] += 1
-        RESULTS[k] = r
+        if r.get("valid") and (not leaders or r["score"] >= leaders[min(len(leaders), 40) - 1][0]):
+            RESULTS[k] = r
+            if len(RESULTS) > 400:  # keep memory flat: only results of current leaders
+                keep = {key(p) for _, p, _ in leaders}
+                for x in [x for x in RESULTS if x not in keep]:
+                    RESULTS.pop(x, None)
         row = dict(run=run_id, time=_now(), key=k, origin=origin, why=why, params=p, **r)
         remember(row)
         if r.get("valid"):

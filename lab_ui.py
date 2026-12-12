@@ -4,83 +4,15 @@ Start / stop Ollama, the AI research lab and the live AI watcher, and see what t
 """
 import json
 import os
-import subprocess
-import sys
 import time
 from pathlib import Path
 
 import pandas as pd
-import psutil
-import requests
 import streamlit as st
 
-ROOT = Path(__file__).resolve().parent
-LAB = ROOT / "data" / "research" / "ai_lab"
-LIVE_LOG = ROOT / "data" / "live"
-OLLAMA_DIR = Path(os.environ.get("OLLAMA_DIR", r"D:\Ollama"))
-OLLAMA_URL = "http://127.0.0.1:11434"
-MODEL = os.environ.get("AI_LOCAL_MODEL", "qwen3:8b")
+from gold_bot.ai_control import LAB, OLLAMA, PARTS, ollama_ok, procs, start, stop  # noqa: E402
+
 C_SCORE = 0.301  # GOLDM C search best, the bar to beat
-DETACH = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | 0x08000000) if os.name == "nt" else 0
-
-AI_ENV = dict(AI_PROVIDER="ollama", AI_BASE_URL=OLLAMA_URL, AI_MODEL_FAST=MODEL, AI_MODEL_DEEP=MODEL, AI_LIVE_MINUTES="15",
-              AI_CHAMPION="GOLDM C search best", PYTHONUNBUFFERED="1", OLLAMA_MODELS=str(OLLAMA_DIR / "models"))
-
-PARTS = {
-    "Ollama (local AI model)": dict(match=lambda c: "ollama" in c and "serve" in c,
-                                    cmd=[str(OLLAMA_DIR / "ollama.exe"), "serve"], log=OLLAMA_DIR / "serve.log"),
-    "AI research lab": dict(match=lambda c: "gold_bot.ai_lab" in c, cmd=[sys.executable, "-m", "gold_bot.ai_lab"],
-                            log=LAB / "stdout.log"),
-    "Live AI watcher": dict(match=lambda c: "gold_bot.ai_watch" in c and "loop" in c,
-                            cmd=[sys.executable, "-m", "gold_bot.ai_watch", "loop"], log=LIVE_LOG / "ai_local.log"),
-}
-
-
-def procs(match):
-    out = []
-    for p in psutil.process_iter(["pid", "cmdline", "create_time"]):
-        try:
-            c = " ".join(p.info["cmdline"] or []).lower()
-        except (psutil.Error, TypeError):
-            continue
-        if c and match(c):
-            out.append(p)
-    return out
-
-
-def ollama_ok():
-    try:
-        r = requests.get(OLLAMA_URL + "/api/tags", timeout=2).json()
-        return True, [m["name"] for m in r.get("models", [])]
-    except Exception:
-        return False, []
-
-
-def start(name):
-    part = PARTS[name]
-    if procs(part["match"]):
-        return f"{name} is already running"
-    if name != "Ollama (local AI model)" and not ollama_ok()[0]:
-        start("Ollama (local AI model)")
-        for _ in range(20):
-            if ollama_ok()[0]:
-                break
-            time.sleep(1)
-    part["log"].parent.mkdir(parents=True, exist_ok=True)
-    log = open(part["log"], "a", encoding="utf-8")
-    subprocess.Popen(part["cmd"], cwd=str(ROOT), env={**os.environ, **AI_ENV}, stdout=log, stderr=subprocess.STDOUT,
-                     stdin=subprocess.DEVNULL, creationflags=DETACH, close_fds=True)
-    return f"{name} started"
-
-
-def stop(name):
-    ps = procs(PARTS[name]["match"])
-    for p in ps:
-        for c in p.children(recursive=True):
-            c.terminate()
-        p.terminate()
-    psutil.wait_procs(ps, timeout=10)
-    return f"{name} stopped" if ps else f"{name} was not running"
 
 
 @st.cache_data(ttl=25)
@@ -116,7 +48,7 @@ cols = st.columns(3)
 for col, name in zip(cols, PARTS):
     with col:
         ps = procs(PARTS[name]["match"])
-        if name.startswith("Ollama"):
+        if name == OLLAMA:
             ok, models = ollama_ok()
             state = "🟢 running" if ok else ("🟡 starting" if ps else "🔴 stopped")
             extra = f"models: {', '.join(models) or 'none'}"
@@ -126,10 +58,10 @@ for col, name in zip(cols, PARTS):
         st.markdown(f"**{name}**  \n{state}  \n<small>{extra}</small>", unsafe_allow_html=True)
         b1, b2 = st.columns(2)
         if b1.button("Start", key="s" + name, disabled=bool(ps), width="stretch"):
-            msg.info(start(name)); time.sleep(2); st.rerun()
+            msg.info(start(name, by_owner=True)); time.sleep(2); st.rerun()
         if b2.button("Stop", key="t" + name, disabled=not ps, width="stretch"):
-            msg.info(stop(name)); time.sleep(1); st.rerun()
-st.caption("The live watcher only does work while the market is open and a trading session is running. "
+            msg.info(stop(name, by_owner=True)); time.sleep(1); st.rerun()
+st.caption("A watchdog checks every 5 minutes: it restarts anything you switched ON that has stopped, and frees memory when RAM runs low. Stop here = it stays stopped. The live watcher only does work while the market is open and a trading session is running. "
            "The lab runs all the time. Both start Ollama by themselves if it is off.")
 
 
