@@ -39,6 +39,9 @@ def unload_model():
 
 
 def main():
+    if not ui.any_on():  # nothing is switched on: do nothing and switch this check off
+        ui.watchdog(False)
+        return
     for name, part in ui.PARTS.items():
         ps = ui.procs(part["match"])
         if len(ps) > 1 and name != ui.OLLAMA:  # duplicates: keep the oldest

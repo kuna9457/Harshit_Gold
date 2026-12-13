@@ -35,6 +35,25 @@ PARTS = {
 }
 
 
+TASK = "GoldBot AI Guard"
+
+
+def watchdog(on):
+    """The 5-minute memory / restart check (Windows Task Scheduler) only runs while something is switched ON."""
+    if os.name != "nt":
+        return True
+    if on:
+        pyw = Path(sys.executable).with_name("pythonw.exe")  # pythonw: no console window flashing every 5 minutes
+        args = ["/Create", "/F", "/SC", "MINUTE", "/MO", "5", "/TN", TASK, "/TR", f'"{pyw}" "{ROOT / "ai_guard_run.pyw"}"']
+    else:
+        args = ["/Change", "/TN", TASK, "/DISABLE"]
+    return subprocess.run(["schtasks", *args], capture_output=True, creationflags=0x08000000).returncode == 0
+
+
+def any_on():
+    return any(flag(n).exists() for n in PARTS)
+
+
 def flag(name):
     return FLAGS / (name.split(" (")[0].replace(" ", "_").lower() + ".on")
 
@@ -64,6 +83,7 @@ def start(name, by_owner=False):
     if by_owner:
         FLAGS.mkdir(parents=True, exist_ok=True)
         flag(name).touch()
+        watchdog(True)
     if procs(part["match"]):
         return f"{name} is already running"
     if name != OLLAMA and not ollama_ok()[0]:
@@ -83,6 +103,8 @@ def start(name, by_owner=False):
 def stop(name, by_owner=False):
     if by_owner:
         flag(name).unlink(missing_ok=True)
+        if not any_on():
+            watchdog(False)
     ps = procs(PARTS[name]["match"])
     for p in ps:
         try:
