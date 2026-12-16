@@ -350,6 +350,33 @@ for _k, _t in TIMEFRAMES.items():
     PARAMS[f"w_tf_{_k}"] = _p(G_TF, f"Weight: {_t['label']}", "int", _t["weight"], 0, 10, 1,
                               help="Weighted mode only. 0 = the timeframe is ignored.")
 
+# MCX technical 15m strategies (gold_bot/strategies15.py). Read only by the 15m mode; the daily engine ignores them.
+G_S15 = "MCX technical 15m (S2 / S5 / S6)"
+PARAMS.update({
+    "strategy_mode": _p(G_S15, "Strategy mode", "choice", "technical_15m", choices=["technical_15m", "daily_macro"], sweep=False,
+                        help="technical_15m = S2/S5/S6 on 15m MCX bars. daily_macro = the factor-score daily strategy."),
+    "instrument": _p(G_S15, "Instrument", "choice", "GOLDM", choices=["GOLDM", "GOLD"], sweep=False,
+                     help="GOLDM = Gold Mini 100 g (Rs 10 a point a lot). GOLD = 1 kg (Rs 100 a point a lot)."),
+    "s15_use_s2": _p(G_S15, "S2 VWAP reclaim", "bool", True, help="Close crosses the session VWAP (reset at 09:00 IST)."),
+    "s15_use_s5": _p(G_S15, "S5 Z-score pullback", "bool", True, help="z(20) beyond the level in the last 3 bars, then a close through the previous bar's high / low."),
+    "s15_use_s6": _p(G_S15, "S6 Stochastic turn", "bool", True, help="%K(14) crosses %D(3) from below the low level / above the high level."),
+    "s15_allow_short": _p(G_S15, "Allow short trades", "bool", True),
+    "s15_short_needs_daily": _p(G_S15, "Shorts need the daily filter", "bool", True, help="Daily EMA50 falling over 3 days and the daily close below it."),
+    "s15_trail_atr": _p(G_S15, "Trail distance (x 1h ATR)", "float", 2.5, 0.5, 6.0, 0.25, sweep=False),
+    "s15_stop_min_atr": _p(G_S15, "Minimum stop (x 1h ATR)", "float", 1.5, 0.5, 4.0, 0.25, sweep=False),
+    "s15_stop_max_atr": _p(G_S15, "Skip if the stop is wider than (x 1h ATR)", "float", 4.0, 1.0, 10.0, 0.5, sweep=False),
+    "s15_stop_pad_atr": _p(G_S15, "Stop padding beyond the swing (x 1h ATR)", "float", 0.25, 0.0, 2.0, 0.05, sweep=False),
+    "s15_swing_bars": _p(G_S15, "Swing lookback (bars, 15m and 1h)", "int", 5, 2, 20, 1, sweep=False),
+    "s15_be_at_r": _p(G_S15, "Breakeven + trail start at (R)", "float", 1.0, 0.25, 5.0, 0.25, sweep=False),
+    "s15_max_hold_days": _p(G_S15, "Maximum holding (days)", "float", 10, 1, 30, 1, sweep=False),
+    "s15_ext_max_atr": _p(G_S15, "1h overextension limit (x 1h ATR from EMA20)", "float", 2.5, 0.5, 6.0, 0.25, sweep=False),
+    "s15_z_level": _p(G_S15, "S5 z-score level", "float", 1.0, 0.5, 3.0, 0.1, sweep=False),
+    "s15_stoch_lo": _p(G_S15, "S6 oversold level (%D below)", "float", 25.0, 5.0, 50.0, 1.0, sweep=False),
+    "s15_stoch_hi": _p(G_S15, "S6 overbought level (%D above)", "float", 75.0, 50.0, 95.0, 1.0, sweep=False),
+    "s15_flatten_at_close": _p(G_S15, "Close positions before the session close", "bool", False),
+    "s15_lots": _p(G_S15, "Lots", "int", 1, 1, 50, 1, sweep=False),
+})
+
 DEFAULT_PARAMS = {k: v["default"] for k, v in PARAMS.items()}
 
 # ---------------------------------------------------------

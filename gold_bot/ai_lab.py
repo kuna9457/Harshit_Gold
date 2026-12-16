@@ -38,7 +38,7 @@ COSTS = {**COST_PRESETS["MCX gold, Upstox data (INR per 10 g)"], "lot_size": LOT
 CAPITAL = 2_000_000.0
 FIXED = dict(lot_units=LOT, fixed_lots=1, use_hmm_gate=False, sizing_mode="risk", deployed_capital=0.0)
 SKIP = {"lot_units", "fixed_lots", "deployed_capital", "use_hmm_gate", "vol_source", "fed_series", "cpi_lag_days"}
-SKIP |= {k for k in PARAMS if k.startswith(("w_tf_", "inc_tf_", "mtf_", "hmm_"))}
+SKIP |= {k for k in PARAMS if k.startswith(("w_tf_", "inc_tf_", "mtf_", "hmm_", "s15_"))} | {"strategy_mode", "instrument"}
 MUTABLE = [k for k, v in PARAMS.items() if k not in SKIP]
 
 STATE = dict(started=None, tests=0, best=None, leaders=[], ideas=0, last_idea="", errors=0)
