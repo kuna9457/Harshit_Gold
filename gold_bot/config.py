@@ -376,6 +376,7 @@ PARAMS.update({
     "s15_flatten_at_close": _p(G_S15, "Close positions before the session close", "bool", False),
     "s15_lots": _p(G_S15, "Lots", "int", 1, 1, 50, 1, sweep=False),
 })
+GROUP_ORDER.append(G_S15)
 
 DEFAULT_PARAMS = {k: v["default"] for k, v in PARAMS.items()}
 
