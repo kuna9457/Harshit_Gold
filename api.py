@@ -8,6 +8,7 @@ Login: set APP_PASSWORD in .env to require one; without it the API is open. Pape
 """
 import hashlib
 import hmac
+import json
 import math
 import os
 import re
@@ -21,7 +22,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from gold_bot import journal, macro, mcx_live, recorder, store, upstox
+from gold_bot import journal, kotak, macro, mcx_live, recorder, store, upstox
 from gold_bot.config import CATEGORY_ORDER, COST_FIELDS, COST_PRESETS, DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS
 
 warnings.filterwarnings("ignore")
@@ -162,7 +163,7 @@ def feed(stream):
     buy_lv = getattr(stream, "depth_buy", [])[:5]
     sell_lv = getattr(stream, "depth_sell", [])[:5]
     slip = stream.estimate_fill(+1, 1.0) if (buy_lv or sell_lv) else None
-    return dict(connected=st["connected"], tick_age=None if st["age"] == float("inf") else st["age"],
+    return dict(connected=st["connected"], source=st.get("source"), tick_age=None if st["age"] == float("inf") else st["age"],
                 trade_age=None if st["trade_age"] == float("inf") else st["trade_age"],
                 latency_ms=st["latency"] * 1000 if st["latency"] == st["latency"] else None, rate=st["rate"],
                 messages=st["messages"], trades=st["trades"], reconnects=st["reconnects"], contract=st["contract"],
@@ -407,7 +408,7 @@ def session_start(body: dict = Body(...)):
     if _pw() and not hmac.compare_digest(str(body.get("password", "")).encode(), _pw().encode()):
         time.sleep(1)
         raise HTTPException(403, "Wrong password: it is needed to start a new session")
-    if not upstox.configured():
+    if not (upstox.configured() or kotak.configured()):
         raise HTTPException(400, "Add the Upstox token first (Broker page).")
     name = body.get("settings", "__startup__")
     d = _named(name)
@@ -575,6 +576,79 @@ def backtest(body: dict = Body(...)):
                    drawdown=[dict(t=t, v=v * 100) for t, v in dd.resample("W").min().items()],
                    years=[dict(y=t.year, v=v) for t, v in yr.items()],
                    trades=tr.drop(columns=[c for c in ("regime", "hmm_state", "size_mult") if c in tr]).iloc[::-1]))
+
+
+# ---------------------------------------------------------------- MCX technical 15m strategies (S2 / S5 / S6), backtest only
+S15_DEFAULT = "MCX Technical 15m (S2+S5+S6)"
+
+
+def _s15_doc(name=S15_DEFAULT):
+    """A saved setting by name (database first, then the file shipped in data/saved_settings), with 15m defaults filled in."""
+    from gold_bot import strategies15 as S
+    try:
+        d = store.load_named(name)
+    except Exception:
+        path = store.DATA / "saved_settings" / f"{name}.json"
+        if not path.exists():
+            raise HTTPException(404, f"No saved setting '{name}'")
+        d = json.loads(path.read_text())
+    p = d.get("params") or {}
+    return dict(name=name, params={k: p.get(k, v) for k, v in S.DEFAULTS.items()}, saved=d.get("saved"))
+
+
+@app.get("/api/s15/setting", dependencies=[Depends(auth)])
+def s15_setting(name: str = S15_DEFAULT):
+    from gold_bot import strategies15 as S
+    names = [S15_DEFAULT] + [n for n in store.list_named() if n != S15_DEFAULT]
+    return js(dict(**_s15_doc(name), names=names, strategies=S.STRATEGIES,
+                   specs={k: dict(PARAMS[k], key=k) for k in S.DEFAULTS}))
+
+
+@app.get("/api/s15/data", dependencies=[Depends(auth)])
+def s15_data():
+    """15m data status per instrument: range, bar count, roll points, longest gap inside a session."""
+    from gold_bot import mcx_session, strategies15 as S
+    out = {}
+    for u in ("GOLDM", "GOLD"):
+        try:
+            b = S.load_mcx(u)
+            day = mcx_session.session_day(b.index)
+            gaps = pd.Series(b.index[1:] - b.index[:-1])[day[1:] == day[:-1]]
+            out[u] = dict(first=b.index[0], last=b.index[-1], bars=len(b), sessions=int(day.nunique()),
+                          rolls=S.roll_points(u), longest_gap_min=float(gaps.max().total_seconds() / 60) if len(gaps) else 0.0)
+        except Exception as e:
+            out[u] = dict(error=str(e)[:200])
+    return js(out)
+
+
+@app.post("/api/s15/backtest", dependencies=[Depends(auth)])
+def s15_backtest(body: dict = Body(...)):
+    """Backtest S2/S5/S6 on the continuous MCX series (session aligned, MCX charges). Paper research only."""
+    from gold_bot import strategies15 as S
+    p = {k: body.get("params", {}).get(k, v) for k, v in S.DEFAULTS.items()}
+    inst = body.get("instrument") or p["instrument"]
+    if inst not in ("GOLD", "GOLDM"):
+        raise HTTPException(400, "Instrument must be GOLD or GOLDM")
+    if not any(p[f"s15_use_{s.lower()}"] for s in S.STRATEGIES):
+        raise HTTPException(400, "Tick at least one of S2 / S5 / S6")
+    t0 = time.time()
+    try:
+        r = S.run(inst, body.get("start") or None, body.get("end") or None, p, lots=int(body.get("lots") or p["s15_lots"]),
+                  cost_mult=float(body.get("cost_mult") or 1.0))
+    except Exception as e:
+        raise HTTPException(400, str(e)[:300])
+    tr, f = r["trades"], r["features"]
+    # price chart: the 15m closes of the tested range (thinned to <= 4000 points) + every entry / exit
+    lo = pd.Timestamp(body.get("start") or f.index[0]); hi = pd.Timestamp(body.get("end") or f.index[-1]) + pd.Timedelta(days=1)
+    px = f.loc[(f.index >= lo) & (f.index < hi), ["Close", "vwap"]]
+    step = max(len(px) // 4000, 1)
+    eq = r["equity"]
+    return js(dict(seconds=round(time.time() - t0, 1), instrument=inst, lots=r["lots"], units=r["units"], first=r["first"], last=r["last"],
+                   stats=r["stats"], by_strategy=r["by_strategy"], by_side=r["by_side"], by_month=r["by_month"],
+                   equity=[dict(t=t, v=v - eq.iloc[0]) for t, v in eq.items()] if len(eq) else [],
+                   price=[dict(t=t, c=row.Close) for t, row in px.iloc[::step].iterrows()],
+                   trades=tr.drop(columns=[c for c in ("units",) if c in tr]).iloc[::-1] if len(tr) else [],
+                   costs=r["costs"]))
 
 
 # ---------------------------------------------------------------- macro and correlation view (information only)
