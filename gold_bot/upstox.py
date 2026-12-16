@@ -881,6 +881,8 @@ def feed_connection():
     with _FEED_LOCK:
         if "f" not in _FEED or not _FEED["f"]._thread.is_alive():
             _FEED["f"] = _Feed()
+        from . import kotak  # backup price feed for the times Upstox is not delivering
+        kotak.start(_FEED["f"])
         return _FEED["f"]
 
 
@@ -908,6 +910,7 @@ class UpstoxStream:
         self.listeners = []
         self._bar = None
         self._lock = threading.Lock()
+        self.expiry, self.upx_msg, self.backup, self.backup_error = "", 0.0, False, ""  # Kotak backup feed
         self.feed = feed_connection()
         self._thread = self.feed._thread  # ticks.get_stream checks this is alive
         self.feed.add(self)
@@ -916,7 +919,7 @@ class UpstoxStream:
         """Look up the front-month contract (cached instrument list). Returns True when it worked."""
         try:
             sp = contract_specs(self.underlying)
-            self.key, self.contract = sp["instrument_key"], sp["trading_symbol"]
+            self.key, self.contract, self.expiry = sp["instrument_key"], sp["trading_symbol"], sp["expiry"]
             self.lot_size = float(sp["lot_size"] or 1) or 1.0  # the feed's trade quantity is in these units
             self.qty_multiplier = float(sp["qty_multiplier"] or 1) or 1.0
             return True
@@ -947,6 +950,7 @@ class UpstoxStream:
     def _apply(self, f, now):
         try:
             self.last_msg, self.n_msgs = now, self.n_msgs + 1
+            self.upx_msg, self.backup = now, False  # Upstox is delivering: it takes over from the backup
             ff = f.fullFeed.marketFF
             lt = ff.ltpc if f.HasField("fullFeed") else f.ltpc
             qs = ff.marketLevel.bidAskQuote
@@ -987,11 +991,38 @@ class UpstoxStream:
             self.own_error = f"{type(e).__name__}: {e}"[:200]
             return
         self.raw = f  # the message itself, for the tick recorder
+        self._notify()
+
+    def _notify(self):
         for fn in list(self.listeners):
             try:
                 fn(self)
             except Exception as e:
                 self.own_error = f"listener: {type(e).__name__}: {e}"[:200]
+
+    def apply_backup(self, q, now):
+        """One Kotak quote (kotak.parse) while Upstox is not delivering. Order book depth is dropped (fills then use the
+        best bid / ask plus slippage) and day volume is 0, because Kotak's volume units are not verified against Upstox's."""
+        self.last_msg, self.n_msgs, self.backup, self.backup_error = now, self.n_msgs + 1, True, ""
+        self.depth_buy, self.depth_sell, self.raw = [], [], None
+        if (q["bid"], q["ask"]) != (self.bid, self.ask):
+            self.bid, self.ask = q["bid"], q["ask"]
+            if self.bid == self.bid:
+                self.quotes.append((now, self.bid, self.ask))
+                self.n_quotes += 1
+        stamp = q["time"] if q["time"] == q["time"] and abs(now - q["time"]) < 86400 else 0.0
+        if q["last"] != self.last or (stamp and stamp > self.ltt):
+            self.last, self.ltt = q["last"], stamp or now
+            self.last_qty = q["qty"]
+            self.last_side = "buy" if self.last >= self.ask else "sell" if self.last <= self.bid else ""
+            self.trades.append((self.ltt, self.last, self.last_qty, self.last_side))
+            self.n_trades += 1
+        self.ltps.append((now, self.last))
+        if q["open"] == q["open"]:
+            self.day = dict(open=q["open"], high=q["high"], low=q["low"], close=self.last, volume=0.0, ts=now)
+        px = self.mid if self.mid == self.mid else self.last
+        self._on_price(now, px)
+        self._notify()
 
     def _on_price(self, t, price):
         start = int(t // BAR_SECONDS * BAR_SECONDS)
@@ -1043,6 +1074,8 @@ class UpstoxStream:
         return self.recv_ts - self.exch_ts if self.exch_ts and self.recv_ts else float("nan")
 
     def fresh(self, within=300):
+        if self.backup:  # polled every second: 15 s without an answer means the price is stale
+            return self.age() < 15 and self.mid == self.mid
         # Upstox only sends when something changes, so a quiet market is not a stale one while the socket is up
         return self.connected and self.age() < within and self.mid == self.mid
 
@@ -1075,8 +1108,10 @@ class UpstoxStream:
                             columns=["Time (IST)", "Price", "Lots", "Aggressor"])
 
     def status(self):
-        return dict(connected=self.connected, age=self.age(), trade_age=self.trade_age(), latency=self.latency(),
+        on_backup = self.backup and self.fresh()
+        return dict(connected=self.connected or on_backup, age=self.age(), trade_age=self.trade_age(),
+                    latency=float("nan") if self.backup else self.latency(),
                     reconnects=self.reconnects, quotes=self.n_quotes, trades=self.n_trades, messages=self.n_msgs,
                     feed_messages=self.feed.n_msgs, contracts_on_feed=len(self.feed.streams),
-                    rate=self.rate(), error=self.error, uptime=time.time() - self.started, contract=self.contract,
-                    market=self.market_status, source="websocket")
+                    rate=self.rate(), error=self.backup_error or ("" if on_backup else self.error), uptime=time.time() - self.started, contract=self.contract,
+                    market=self.market_status, source="kotak backup" if on_backup else "websocket")

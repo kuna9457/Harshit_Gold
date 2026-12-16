@@ -98,6 +98,8 @@ def add(underlying, contract, row):
 
 def _listener(underlying):
     def on_message(stream):
+        if getattr(stream, "backup", False):  # recordings stay Upstox-only
+            return
         try:
             add(underlying, stream.contract or underlying, row_from(getattr(stream, "raw", None), stream.last_msg))
         except Exception as e:
