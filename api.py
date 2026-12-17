@@ -652,6 +652,35 @@ def s15_backtest(body: dict = Body(...)):
 
 
 # ---------------------------------------------------------------- macro and correlation view (information only)
+# ---------------------------------------------------------------- 15m strategies: live PAPER trading (no broker orders)
+@app.get("/api/s15/live", dependencies=[Depends(auth)])
+def s15_live_view():
+    from gold_bot import s15_live
+    return js(s15_live.view())
+
+
+@app.post("/api/s15/live/start", dependencies=[Depends(auth)])
+def s15_live_start(body: dict = Body(...)):
+    from gold_bot import s15_live
+    name = body.get("setting") or S15_DEFAULT
+    p = {**_s15_doc(name)["params"], **(body.get("params") or {})}
+    inst = body.get("instrument") or p.get("instrument") or "GOLDM"
+    if inst not in ("GOLD", "GOLDM"):
+        raise HTTPException(400, "Instrument must be GOLD or GOLDM")
+    try:
+        s15_live.start(inst, int(body.get("lots") or p.get("s15_lots") or 1), p, name)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return js(s15_live.view())
+
+
+@app.post("/api/s15/live/stop", dependencies=[Depends(auth)])
+def s15_live_stop(body: dict = Body(default={})):
+    from gold_bot import s15_live
+    s15_live.stop(close_positions=body.get("close_positions", True))
+    return js(s15_live.view())
+
+
 @app.get("/api/macro", dependencies=[Depends(auth)])
 def macro_view(settings: str = "__startup__", market: str = "MCX", basis: str = "change", horizon: int = 1,
                years: int = 5, window: int = 60, off: str = ""):
@@ -882,6 +911,12 @@ def resume():
         ai_watch.ensure()
     except Exception as e:
         journal.activity("ai watcher failed to start", "error", error=journal.mask(e)[:300])
+    try:
+        from gold_bot import s15_live
+        if s15_live.ensure():
+            journal.activity("15m paper session resumed")
+    except Exception as e:
+        journal.activity("15m paper session failed to resume", "error", error=journal.mask(e)[:300])
     try:
         recorder.ensure()
     except Exception as e:
