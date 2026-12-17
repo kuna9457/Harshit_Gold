@@ -17,7 +17,7 @@ DEFAULTS = dict(
     strategy_mode="technical_15m", instrument="GOLDM", s15_use_s2=True, s15_use_s5=True, s15_use_s6=True,
     s15_allow_short=True, s15_short_needs_daily=True, s15_trail_atr=2.5, s15_stop_min_atr=1.5, s15_stop_max_atr=4.0,
     s15_stop_pad_atr=0.25, s15_swing_bars=5, s15_be_at_r=1.0, s15_max_hold_days=10, s15_ext_max_atr=2.5,
-    s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_lots=1)
+    s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_tp_r=0.0, s15_lots=1)
 M15 = pd.Timedelta(minutes=15)
 
 
@@ -119,6 +119,7 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
     hold_time = pd.Timedelta(days=float(p["s15_max_hold_days"]))
     pad, mn, mx = p["s15_stop_pad_atr"], p["s15_stop_min_atr"], p["s15_stop_max_atr"]
     trail, be = p["s15_trail_atr"], p["s15_be_at_r"]
+    tp_r = float(p.get("s15_tp_r") or 0)
     trades = []
     i = 0
     while i < n - 1:
@@ -148,6 +149,9 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
                 exit_px, reason = min(stop, O[k]), "Stop" if stop < entry else ("Breakeven" if stop == entry else "Trail")
             elif side < 0 and H[k] >= stop:
                 exit_px, reason = max(stop, O[k]), "Stop" if stop > entry else ("Breakeven" if stop == entry else "Trail")
+            elif tp_r > 0 and ((side > 0 and H[k] >= entry + tp_r * dist) or (side < 0 and L[k] <= entry - tp_r * dist)):
+                tgt = entry + side * tp_r * dist
+                exit_px, reason = (max(tgt, O[k]) if side > 0 else min(tgt, O[k])), "Take profit"
             elif TR1[k] == -side:
                 exit_px, reason = C[k], "1h trend flip"
             elif (align == "utc" and k - j + 1 >= hold_bars) or (align == "mcx" and idx[k] + M15 - idx[j] >= hold_time):
@@ -230,7 +234,7 @@ def mcx_costs():
     return dict(COST_PRESETS["MCX gold, Upstox data (INR per 10 g)"], spread=22.0)
 
 
-def run(instrument="GOLDM", start=None, end=None, params=None, costs=None, lots=None, bars=None, cost_mult=1.0):
+def run(instrument="GOLDM", start=None, end=None, params=None, costs=None, lots=None, bars=None, cost_mult=1.0, capital=300_000.0):
     """Backtest the ticked strategies on the continuous MCX series (session aligned). Each strategy keeps its own
     position slot. Returns dict(trades, equity, metrics, stats, by_strategy, by_side, by_month, first, last)."""
     from . import engine, upstox
@@ -251,7 +255,7 @@ def run(instrument="GOLDM", start=None, end=None, params=None, costs=None, lots=
         tr = tr[(tr["signal_time"] >= pd.Timestamp(start or "1900")) & (tr["signal_time"] <= pd.Timestamp(end or "2100") + pd.Timedelta(days=1))]
         tr = tr.sort_values("entry_time").reset_index(drop=True)
         tr["lots"] = lots
-    cap = 100_000.0
+    cap = float(capital)
     eq = pd.Series(0.0, index=f.index)
     if len(tr):
         pnl = tr.groupby(tr["exit_time"].dt.floor("D"))["net_pnl"].sum()
@@ -284,5 +288,5 @@ def summary(tr, eq):
     dd = (eq - eq.cummax()).min() if len(eq) else 0.0
     return dict(trades=len(tr), trades_per_week=len(tr) / (days / 7), net_pnl=tr["net_pnl"].sum(), gross_pnl=tr["gross_pnl"].sum(),
                 charges=tr["charges"].sum() + tr["spread_slip"].sum(), win_rate=(tr["net_pnl"] > 0).mean() * 100,
-                profit_factor=pf(tr["net_pnl"]), max_drawdown=float(dd), avg_hold_hours=float(((tr["exit_time"] - tr["entry_time"]).dt.total_seconds() / 3600).mean()),
+                profit_factor=pf(tr["net_pnl"]), max_drawdown=float(dd), max_drawdown_pct=float(((eq / eq.cummax() - 1).min() * 100) if len(eq) else 0.0), capital=float(eq.iloc[0]) if len(eq) else 0.0, avg_hold_hours=float(((tr["exit_time"] - tr["entry_time"]).dt.total_seconds() / 3600).mean()),
                 avg_R=tr["R_net"].mean(), best=tr["net_pnl"].max(), worst=tr["net_pnl"].min())

@@ -634,7 +634,7 @@ def s15_backtest(body: dict = Body(...)):
     t0 = time.time()
     try:
         r = S.run(inst, body.get("start") or None, body.get("end") or None, p, lots=int(body.get("lots") or p["s15_lots"]),
-                  cost_mult=float(body.get("cost_mult") or 1.0))
+                  cost_mult=float(body.get("cost_mult") or 1.0), capital=float(body.get("capital") or 300000))
     except Exception as e:
         raise HTTPException(400, str(e)[:300])
     tr, f = r["trades"], r["features"]

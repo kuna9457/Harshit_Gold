@@ -126,6 +126,8 @@ def on_price(st, last, t):
             stop = pos["stop"]
             why = "Stop" if side * (stop - pos["entry"]) < 0 else ("Breakeven" if stop == pos["entry"] else "Trail")
             _close(st, name, last, why, t)
+        elif pos.get("target") and side * (last - pos["target"]) >= 0:
+            _close(st, name, pos["target"], "Take profit", t)  # a resting limit order fills at the target
 
 
 def on_bar(st, b, last, t, source, contract):
@@ -206,7 +208,8 @@ def on_bar(st, b, last, t, source, contract):
             continue
         st["positions"][name] = dict(side="Long" if side > 0 else "Short", signal_time=str(k_time), entry_time=str(t),
                                      entry=entry, dist=float(dist), A=A_now, stop=entry - side * dist, best=entry,
-                                     bars=0, units=_units(st), contract=contract, source=source)
+                                     bars=0, units=_units(st), contract=contract, source=source,
+                                     target=(entry + side * float(p.get("s15_tp_r") or 0) * dist) if float(p.get("s15_tp_r") or 0) > 0 else None)
         journal.activity("s15 entry", strategy=name, side=sg["side"], price=entry, stop=round(entry - side * dist, 1),
                          instrument=st["instrument"])
 
