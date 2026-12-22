@@ -374,6 +374,8 @@ PARAMS.update({
     "s15_stoch_lo": _p(G_S15, "S6 oversold level (%D below)", "float", 25.0, 5.0, 50.0, 1.0, sweep=False),
     "s15_stoch_hi": _p(G_S15, "S6 overbought level (%D above)", "float", 75.0, 50.0, 95.0, 1.0, sweep=False),
     "s15_tp_r": _p(G_S15, "Take profit (x R, 0 = none, trailing only)", "float", 0.0, 0.0, 10.0, 0.5, sweep=False),
+    "s15_tp_rs": _p(G_S15, "Take profit in rupees per lot (0 = off; overrides x R)", "float", 0.0, 0.0, 100000.0, 500.0, sweep=False),
+    "s15_max_risk_rs": _p(G_S15, "Skip trades whose stop risks more than this many rupees (0 = off)", "float", 0.0, 0.0, 200000.0, 1000.0, sweep=False),
     "s15_flatten_at_close": _p(G_S15, "Close positions before the session close", "bool", False),
     "s15_lots": _p(G_S15, "Lots", "int", 1, 1, 50, 1, sweep=False),
 })

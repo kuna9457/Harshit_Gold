@@ -17,7 +17,7 @@ DEFAULTS = dict(
     strategy_mode="technical_15m", instrument="GOLDM", s15_use_s2=True, s15_use_s5=True, s15_use_s6=True,
     s15_allow_short=True, s15_short_needs_daily=True, s15_trail_atr=2.5, s15_stop_min_atr=1.5, s15_stop_max_atr=4.0,
     s15_stop_pad_atr=0.25, s15_swing_bars=5, s15_be_at_r=1.0, s15_max_hold_days=10, s15_ext_max_atr=2.5,
-    s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_tp_r=0.0, s15_lots=1)
+    s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_tp_r=0.0, s15_tp_rs=0.0, s15_max_risk_rs=0.0, s15_lots=1)
 M15 = pd.Timedelta(minutes=15)
 
 
@@ -120,6 +120,8 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
     pad, mn, mx = p["s15_stop_pad_atr"], p["s15_stop_min_atr"], p["s15_stop_max_atr"]
     trail, be = p["s15_trail_atr"], p["s15_be_at_r"]
     tp_r = float(p.get("s15_tp_r") or 0)
+    tp_rs = float(p.get("s15_tp_rs") or 0) if units else 0.0   # fixed rupee target per trade
+    risk_cap = float(p.get("s15_max_risk_rs") or 0) if units else 0.0
     trades = []
     i = 0
     while i < n - 1:
@@ -137,11 +139,12 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
         else:
             swing = np.nanmax([SH5[i], HH5[i]])
             dist = max(swing - entry + pad * A, mn * A)
-        if not np.isfinite(dist) or dist > mx * A:
+        if not np.isfinite(dist) or dist > mx * A or (risk_cap > 0 and dist * units > risk_cap):
             i += 1
             continue
         stop = entry - side * dist
         best = entry
+        tp_pts = tp_rs / units if tp_rs > 0 else tp_r * dist
         exit_px = reason = None
         k = j
         while k < n:
@@ -149,8 +152,8 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
                 exit_px, reason = min(stop, O[k]), "Stop" if stop < entry else ("Breakeven" if stop == entry else "Trail")
             elif side < 0 and H[k] >= stop:
                 exit_px, reason = max(stop, O[k]), "Stop" if stop > entry else ("Breakeven" if stop == entry else "Trail")
-            elif tp_r > 0 and ((side > 0 and H[k] >= entry + tp_r * dist) or (side < 0 and L[k] <= entry - tp_r * dist)):
-                tgt = entry + side * tp_r * dist
+            elif (tp_r > 0 or tp_rs > 0) and ((side > 0 and H[k] >= entry + tp_pts) or (side < 0 and L[k] <= entry - tp_pts)):
+                tgt = entry + side * tp_pts
                 exit_px, reason = (max(tgt, O[k]) if side > 0 else min(tgt, O[k])), "Take profit"
             elif TR1[k] == -side:
                 exit_px, reason = C[k], "1h trend flip"
