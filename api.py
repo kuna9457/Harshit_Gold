@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import warnings
 from datetime import date, datetime, timezone
@@ -22,7 +23,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from gold_bot import journal, kotak, macro, mcx_live, recorder, store, upstox
+from gold_bot import depth, journal, kotak, macro, mcx_live, recorder, store, upstox
 from gold_bot.config import CATEGORY_ORDER, COST_FIELDS, COST_PRESETS, DEFAULT_PARAMS, FACTORS, GROUP_ORDER, PARAMS
 
 warnings.filterwarnings("ignore")
@@ -765,6 +766,45 @@ def tick_download(day: str, contract: str):
     name = f"ticks_{contract.replace(' ', '-')}_{day}.csv"
     return StreamingResponse(recorder.csv_lines(day, contract), media_type="text/csv",
                              headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+# ---------------------------------------------------------------- market depth and order flow (read-only research)
+_DEPTH_LOCK = threading.Lock()  # one day at a time: the server has little memory
+
+
+def _depth_window(w):
+    if w not in depth.WINDOWS:
+        raise HTTPException(400, "Window must be 10, 60 or 300 seconds")
+    return w
+
+
+@app.get("/api/depth/live", dependencies=[Depends(auth)])
+def depth_live(window: int = 60, underlying: str = "GOLDM"):
+    w = _depth_window(window)
+    if underlying not in mcx_live.LOT_UNITS:
+        raise HTTPException(400, "Unknown contract")
+    out = cached(f"depth|{underlying}|{w}", 2, lambda: depth.live(underlying, w))
+    return js(dict(out, recording=cached("depthrec", 10, recorder.config)))
+
+
+@app.get("/api/depth/day", dependencies=[Depends(auth)])
+def depth_day(day: str, contract: str, window: int = 60):
+    w = _depth_window(window)
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not re.fullmatch(r"[A-Z0-9 ]{3,40}", contract):
+        raise HTTPException(400, "Bad day or contract")
+    with _DEPTH_LOCK:
+        for k in [k for k in _CACHE if k.startswith("depthday|") and k != f"depthday|{day}|{contract}|{w}"]:
+            _CACHE.pop(k, None)  # keep one day in memory
+        out = cached(f"depthday|{day}|{contract}|{w}", 120, lambda: depth.day(recorder.pieces(day, contract), w))
+    if "error" in out:
+        raise HTTPException(500, out["error"])
+    return js(out)
+
+
+@app.get("/api/depth/research", dependencies=[Depends(auth)])
+def depth_research():
+    f = store.DATA / "research" / "market_depth" / "summary.json"
+    return js(json.loads(f.read_text(encoding="utf-8")) if f.exists() else {})
 
 
 # ---------------------------------------------------------------- broker (Upstox token)

@@ -1,0 +1,47 @@
+[
+ {
+  "rule": "All trades",
+  "trades": 12,
+  "net": 10674.691248361827
+ },
+ {
+  "rule": "Vacuum in the 15 min before",
+  "trades": 2,
+  "net": -10237.787774326913
+ },
+ {
+  "rule": "No vacuum",
+  "trades": 10,
+  "net": 20912.479022688738
+ },
+ {
+  "rule": "Absorption before",
+  "trades": 7,
+  "net": -5948.672257970034
+ },
+ {
+  "rule": "No absorption",
+  "trades": 5,
+  "net": 16623.363506331858
+ },
+ {
+  "rule": "Delta agrees with trade",
+  "trades": 9,
+  "net": -16206.018220536651
+ },
+ {
+  "rule": "Delta disagrees",
+  "trades": 3,
+  "net": 26880.709468898476
+ },
+ {
+  "rule": "OFI agrees",
+  "trades": 8,
+  "net": -24673.482224366737
+ },
+ {
+  "rule": "OFI disagrees",
+  "trades": 4,
+  "net": 35348.173472728566
+ }
+]

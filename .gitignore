@@ -17,3 +17,4 @@ deploy.local.ps1
 *.tmp
 DEPLOY_MAC.md
 NEW_DEPLOY_MAC.md
+data/ticks_parquet/

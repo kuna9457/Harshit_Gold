@@ -16,7 +16,8 @@ import threading
 import time
 import uuid
 import zlib
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 
@@ -24,6 +25,8 @@ from . import journal, store, ticks, upstox
 
 FIELDS = ["recv_ms", "ltt_ms", "ltp", "ltq", "volume_day", "bid", "bid_qty", "ask", "ask_qty", "total_buy_qty", "total_sell_qty",
           "oi", "atp"]
+LEVELS = 5  # price levels per side; levels 2-5 are recorded since Dec 2026, older rows simply end after "atp"
+FIELDS += [f"{side}{n}{q}" for n in range(2, LEVELS + 1) for side in ("bid", "ask") for q in ("", "_qty")]
 COLL = "tickdata"
 DEFAULT = dict(on=False, underlyings=["GOLDM"], limit_mb=300)
 FLUSH = 10  # seconds between writes of the minute in progress
@@ -32,6 +35,8 @@ _LOCK = threading.RLock()
 _BUF = {}  # chunk id -> dict(contract, underlying, minute, rows)
 _ATTACHED = {}  # underlying -> (stream, listener)
 _LAST = {}  # underlying -> the last row written, to skip messages that changed nothing recorded
+_RECENT = {}  # underlying -> [contract, deque of the last rows], for the live Market Depth page
+RECENT_ROWS = 4000  # a little over an hour at about one update a second
 _RUN = uuid.uuid4().hex[:6]  # a restart inside a minute must not overwrite the rows written before it
 STATE = dict(rows=0, last_row=0.0, error="", written_at=None, checked=0.0)
 _THREAD = None
@@ -73,11 +78,16 @@ def row_from(f, now):
     lt = ff.ltpc if full else f.ltpc
     if not lt.ltp:
         return None
-    q = ff.marketLevel.bidAskQuote[0] if full and len(ff.marketLevel.bidAskQuote) else None
+    book = list(ff.marketLevel.bidAskQuote[:LEVELS]) if full else []
+    q = book[0] if book else None
+    deep = []
+    for n in range(1, LEVELS):
+        x = book[n] if n < len(book) else None
+        deep += [x.bidP, int(x.bidQ), x.askP, int(x.askQ)] if x else [0, 0, 0, 0]
     g = (lambda k: getattr(ff, k)) if full else (lambda k: 0)
     return [int(now * 1000), int(lt.ltt), lt.ltp, int(lt.ltq), int(g("vtt")),
             q.bidP if q else 0, int(q.bidQ) if q else 0, q.askP if q else 0, int(q.askQ) if q else 0,
-            int(g("tbq")), int(g("tsq")), int(g("oi")), g("atp")]
+            int(g("tbq")), int(g("tsq")), int(g("oi")), g("atp")] + deep
 
 
 def add(underlying, contract, row):
@@ -92,8 +102,43 @@ def add(underlying, contract, row):
             c = _BUF[key] = dict(contract=contract, underlying=underlying, minute=minute, rows=[], dirty=True)
         c["rows"].append(row)
         c["dirty"] = True
+        rec = _RECENT.get(underlying)
+        if rec is None or rec[0] != contract:
+            rec = _RECENT[underlying] = [contract, deque(_stored_tail(contract, row[0]), maxlen=RECENT_ROWS)]
+        rec[1].append(row)
         STATE["rows"] += 1
         STATE["last_row"] = row[0] / 1000
+
+
+def _pad(line):
+    """A stored row with the empty columns that rows recorded before the 5-level upgrade do not have."""
+    return line + "," * (len(FIELDS) - 1 - line.count(","))
+
+
+def _stored_tail(contract, before_ms, minutes=60):
+    """Rows saved just before a restart, so the live page does not start empty."""
+    db = _mongo()
+    if db is None:
+        return []
+    try:
+        since = datetime.fromtimestamp(before_ms / 1000, timezone.utc).replace(tzinfo=None) - timedelta(minutes=minutes)
+        out = []
+        for d in db[COLL].find({"contract": contract, "minute": {"$gte": since}}).sort("minute", 1):
+            out += [[float(v) if v else float("nan") for v in _pad(x).split(",")]
+                    for x in zlib.decompress(d["data"]).decode().splitlines()]
+        return [r for r in out if r[0] < before_ms]
+    except Exception:
+        return []
+
+
+def recent(underlying):
+    """(contract, the last rows as a DataFrame) from memory; (None, None) before the first update."""
+    with _LOCK:
+        rec = _RECENT.get(underlying)
+        if rec is None:
+            return None, None
+        contract, rows = rec[0], list(rec[1])
+    return contract, pd.DataFrame(rows, columns=FIELDS, dtype=float)
 
 
 def _listener(underlying):
@@ -203,13 +248,28 @@ def csv_lines(day, contract):
         out = []
         for line in zlib.decompress(d["data"]).decode().splitlines():
             t = pd.Timestamp(int(line.split(",", 1)[0]), unit="ms") + upstox.IST
-            out.append(f"{t:%Y-%m-%d %H:%M:%S.%f}"[:-3] + "," + line)
+            out.append(f"{t:%Y-%m-%d %H:%M:%S.%f}"[:-3] + "," + _pad(line))
         yield "\n".join(out) + "\n"
 
 
 def load(day, contract):
     """One recorded day as a DataFrame for backtesting."""
     return pd.read_csv(io.StringIO("".join(csv_lines(day, contract))), parse_dates=["time_ist"])
+
+
+def pieces(day, contract, minutes=60):
+    """The same day in small DataFrames (about an hour each), without the text time column."""
+    text, n = [], 0
+    def frame():
+        return pd.read_csv(io.StringIO("\n".join(text)), names=FIELDS, header=None)
+    for d in _chunks(day, contract):
+        text += [_pad(x) for x in zlib.decompress(d["data"]).decode().splitlines()]
+        n += 1
+        if n >= minutes:
+            yield frame()
+            text, n = [], 0
+    if text:
+        yield frame()
 
 
 def _run():
