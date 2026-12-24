@@ -25,6 +25,7 @@ AI_ENV = dict(AI_PROVIDER="ollama", AI_BASE_URL=OLLAMA_URL, AI_MODEL_FAST=MODEL,
               PYTHONUNBUFFERED="1", OLLAMA_MODELS=str(OLLAMA_DIR / "models"), OLLAMA_KEEP_ALIVE="1m")
 
 OLLAMA = "Ollama (local AI model)"
+PRACTICE = "Practice trader"  # paper only, needs no AI model
 PARTS = {
     OLLAMA: dict(match=lambda c: "ollama" in c and c.rstrip().endswith("serve"),
                  cmd=[str(OLLAMA_DIR / "ollama.exe"), "serve"], log=OLLAMA_DIR / "serve.log"),
@@ -32,6 +33,8 @@ PARTS = {
                             log=LAB / "stdout.log"),
     "Live AI watcher": dict(match=lambda c: "gold_bot.ai_watch" in c and c.rstrip().endswith("loop"),
                             cmd=[sys.executable, "-m", "gold_bot.ai_watch", "loop"], log=ROOT / "data" / "live" / "ai_local.log"),
+    PRACTICE: dict(match=lambda c: "gold_bot.practice_live" in c, cmd=[sys.executable, "-m", "gold_bot.practice_live"],
+                   log=ROOT / "data" / "research" / "practice" / "stdout.log"),
 }
 
 
@@ -86,7 +89,7 @@ def start(name, by_owner=False):
         watchdog(True)
     if procs(part["match"]):
         return f"{name} is already running"
-    if name != OLLAMA and not ollama_ok()[0]:
+    if name not in (OLLAMA, PRACTICE) and not ollama_ok()[0]:
         if not procs(PARTS[OLLAMA]["match"]):
             start(OLLAMA)
         for _ in range(20):

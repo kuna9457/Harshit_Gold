@@ -1,6 +1,6 @@
 """AI Lab control panel (local PC).   Run:  streamlit run lab_ui.py --server.port 8502
 
-Start / stop Ollama, the AI research lab and the live AI watcher, and see what they are doing.
+Start / stop Ollama, the AI research lab, the live AI watcher and the practice trader, and see what they are doing.
 """
 import json
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from gold_bot import practice_learn, practice_live  # noqa: E402
 from gold_bot.ai_control import LAB, OLLAMA, PARTS, ollama_ok, procs, start, stop  # noqa: E402
 
 C_SCORE = 0.301  # GOLDM C search best, the bar to beat
@@ -44,7 +45,7 @@ st.title("AI Lab: control and progress")
 msg = st.empty()
 
 st.subheader("Controls")
-cols = st.columns(3)
+cols = st.columns(len(PARTS))
 for col, name in zip(cols, PARTS):
     with col:
         ps = procs(PARTS[name]["match"])
@@ -63,6 +64,56 @@ for col, name in zip(cols, PARTS):
             msg.info(stop(name, by_owner=True)); time.sleep(1); st.rerun()
 st.caption("A watchdog checks every 5 minutes: it restarts anything you switched ON that has stopped, and frees memory when RAM runs low. Stop here = it stays stopped. The live watcher only does work while the market is open and a trading session is running. "
            "The lab runs all the time. Both start Ollama by themselves if it is off.")
+
+
+@st.fragment(run_every=30)
+def practice():
+    st.subheader("Practice trading (paper, 15 minute, 1 GOLDM lot)")
+    stat = practice_live.status()
+    if stat:
+        st.caption(f"Last update {stat['at'][:19]} IST · market {'open' if stat['market_open'] else 'closed'}"
+                   + (f" · price {stat['price']:,.0f}" if stat.get("price") else "")
+                   + (f" · ⚠️ {stat['error']}" if stat.get("error") else ""))
+    state = practice_live._read_json(practice_live.DIR / "state.json", {})
+    trades = practice_live.read_diary("trade")
+    today = str(practice_live.now_ist().date())
+    rows = []
+    for name in practice_live.variants():
+        mine = [t for t in trades if t["variant"] == name]
+        pos = (state.get(name) or {}).get("position")
+        rows.append({"Version": name, "Open now": f"{'long' if pos['side'] > 0 else 'short'} from {pos['entry']:,.0f}" if pos else "none",
+                     "Trades today": sum(t["time"][:10] == today for t in mine),
+                     "Net today": round(sum(t["net"] for t in mine if t["time"][:10] == today)),
+                     "All trades": len(mine), "Net all": round(sum(t["net"] for t in mine))})
+    st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
+    a, b, c = st.tabs(["Trades", "Suggestions", "Daily note"])
+    with a:
+        if trades:
+            d = pd.DataFrame(trades[-50:][::-1])
+            st.dataframe(d[["variant", "time", "exit_time", "direction", "reason", "net", "session", "volatility", "trend"]],
+                         width="stretch", hide_index=True)
+        else:
+            st.write("No practice trades yet.")
+    with b:
+        if st.button("Look for lessons now"):
+            practice_learn.learn()
+        found = practice_learn.suggestions()
+        if not found:
+            st.write("Nothing that helps in both the older and the newer data.")
+        for i, s in enumerate(found):
+            st.markdown(f"**{s['variant']}: skip {s['rule']}** · older data Rs {s['gain_old']:+,}, newer Rs {s['gain_new']:+,}, "
+                        f"{s['per_day']} trades a day · live: {s['live_losses']} of {s['live_trades']} such trades lost")
+            if st.button("Accept: run it beside the original", key=f"acc{i}"):
+                practice_learn.accept(s)
+                st.rerun()
+    with c:
+        if st.button("Write today's note now"):
+            practice_learn.daily_note()
+        notes = sorted((practice_live.DIR / "notes").glob("*.md"), reverse=True)
+        st.markdown(notes[0].read_text(encoding="utf-8") if notes else "No note yet. One is written at 23:30 on trading days.")
+
+
+practice()
 
 
 @st.fragment(run_every=30)
