@@ -88,3 +88,43 @@ def test_day_in_pieces_equals_the_whole_day():
     whole = depth.windows(depth.updates(d), 60)
     parts = depth.windows(depth.day_updates([d.iloc[:700], d.iloc[700:1900], d.iloc[1900:]]), 60)
     pd.testing.assert_frame_equal(whole, parts)
+
+
+@pytest.fixture
+def two_days(monkeypatch, tmp_path):
+    """Two stored days in files (never the real database)."""
+    import base64
+    import json
+    import zlib
+    monkeypatch.setattr(recorder, "_mongo", lambda: None)
+    monkeypatch.setattr(recorder, "_dir", lambda: tmp_path)
+    monkeypatch.setattr(recorder.journal, "activity", lambda *a, **k: None)
+    for day in ("2026-12-21", "2026-12-22"):
+        for m in range(3):
+            line = ",".join(str(1797910200000 + m) if i == 0 else "1" for i in range(len(recorder.FIELDS)))
+            d = dict(contract="GOLDM FUT 05 JAN 27", underlying="GOLDM", day=day, minute=f"{day}T04:0{m}:00", rows=2, bytes=9,
+                     data=base64.b64encode(zlib.compress(f"{line}\n{line}".encode())).decode())
+            (tmp_path / day).mkdir(exist_ok=True)
+            (tmp_path / day / f"{m}.json").write_text(json.dumps(d))
+    return "GOLDM FUT 05 JAN 27"
+
+
+def test_zip_of_all_days_equals_the_single_csvs(two_days):
+    import io
+    import zipfile
+    z = zipfile.ZipFile(io.BytesIO(b"".join(recorder.zip_all())))
+    assert z.testzip() is None and len(z.namelist()) == 2
+    for day in ("2026-12-21", "2026-12-22"):
+        assert z.read(recorder.csv_name(day, two_days)).decode() == "".join(recorder.csv_lines(day, two_days))
+
+
+def test_delete_removes_only_that_day_and_never_today_while_recording(two_days, monkeypatch):
+    assert recorder.delete("2026-12-21", "OTHER") == 0
+    assert recorder.delete("2026-12-21", two_days) == 6
+    assert [d["day"] for d in recorder.days()] == ["2026-12-22"]
+    with pytest.raises(ValueError):
+        recorder.delete("", two_days)
+    monkeypatch.setattr(recorder, "config", lambda: dict(on=True))
+    today = f"{pd.Timestamp.now(tz='UTC').tz_localize(None) + recorder.upstox.IST:%Y-%m-%d}"
+    with pytest.raises(ValueError):
+        recorder.delete(today, two_days)

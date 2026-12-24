@@ -15,6 +15,7 @@ import json
 import threading
 import time
 import uuid
+import zipfile
 import zlib
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -250,6 +251,58 @@ def csv_lines(day, contract):
             t = pd.Timestamp(int(line.split(",", 1)[0]), unit="ms") + upstox.IST
             out.append(f"{t:%Y-%m-%d %H:%M:%S.%f}"[:-3] + "," + _pad(line))
         yield "\n".join(out) + "\n"
+
+
+class _Pipe:
+    """What zipfile writes to: hands the bytes on at once, so the zip never sits in memory."""
+    def __init__(self):
+        self.parts = []
+
+    def write(self, b):
+        self.parts.append(bytes(b))
+        return len(b)
+
+    def flush(self):
+        pass
+
+    def take(self):
+        out, self.parts = b"".join(self.parts), []
+        return out
+
+
+def zip_all():
+    """Every recorded day as one zip (a CSV per day and contract), a piece at a time."""
+    pipe = _Pipe()
+    with zipfile.ZipFile(pipe, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as z:
+        for d in days():
+            with z.open(csv_name(d["day"], d["contract"]), "w", force_zip64=True) as f:
+                for text in csv_lines(d["day"], d["contract"]):
+                    f.write(text.encode())
+                    if pipe.parts:
+                        yield pipe.take()
+    yield pipe.take()
+
+
+def csv_name(day, contract):
+    return f"ticks_{contract.replace(' ', '-')}_{day}.csv"
+
+
+def delete(day, contract):
+    """Removes one recorded day of one contract for good. Returns the number of rows removed."""
+    if not day or not contract:
+        raise ValueError("day and contract are both needed")
+    if config()["on"] and day == f"{pd.Timestamp.now(tz='UTC').tz_localize(None) + upstox.IST:%Y-%m-%d}":
+        raise ValueError("Today is still being recorded: stop recording first, or delete it tomorrow")
+    rows = sum(d["rows"] for d in _chunks(day, contract, data=False))
+    db = _mongo()
+    if db is not None:
+        db[COLL].delete_many({"day": day, "contract": contract})
+    else:
+        for f in _dir().glob(f"{day}/*.json"):
+            if json.loads(f.read_text())["contract"] == contract:
+                f.unlink()
+    journal.activity("recorded ticks deleted", "warning", day=day, contract=contract, rows=rows)
+    return rows
 
 
 def load(day, contract):

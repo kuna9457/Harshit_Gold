@@ -763,9 +763,30 @@ def tick_stop():
 def tick_download(day: str, contract: str):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not re.fullmatch(r"[A-Z0-9 ]{3,40}", contract):
         raise HTTPException(400, "Bad day or contract")
-    name = f"ticks_{contract.replace(' ', '-')}_{day}.csv"
     return StreamingResponse(recorder.csv_lines(day, contract), media_type="text/csv",
-                             headers={"Content-Disposition": f'attachment; filename="{name}"'})
+                             headers={"Content-Disposition": f'attachment; filename="{recorder.csv_name(day, contract)}"'})
+
+
+@app.get("/api/ticks/download_all", dependencies=[Depends(auth)])
+def tick_download_all():
+    return StreamingResponse(recorder.zip_all(), media_type="application/zip",
+                             headers={"Content-Disposition": 'attachment; filename="ticks_all.zip"'})
+
+
+@app.post("/api/ticks/delete", dependencies=[Depends(auth), Depends(write_guard)])
+def tick_delete(body: dict = Body(...)):
+    day, contract = str(body.get("day") or ""), str(body.get("contract") or "")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) or not re.fullmatch(r"[A-Z0-9 ]{3,40}", contract):
+        raise HTTPException(400, "Bad day or contract")
+    try:
+        rows = recorder.delete(day, contract)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    for k in [k for k in list(_CACHE) if k in ("tickdays", "tickmb") or k.startswith("depthday|")]:
+        _CACHE.pop(k, None)
+    if not rows:
+        raise HTTPException(404, "Nothing is stored for that day")
+    return {"ok": True, "rows": rows}
 
 
 # ---------------------------------------------------------------- market depth and order flow (read-only research)
