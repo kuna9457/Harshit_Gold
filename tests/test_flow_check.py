@@ -141,3 +141,18 @@ def test_backtest_off_equals_before_and_gate_only_removes(monkeypatch):
     i = f.index.get_loc(plain.signal_time[2])
     one = S.simulate(f, "S5", {}, "mcx", units=10.0, costs=S.mcx_costs(), only=i)
     pd.testing.assert_series_equal(one.iloc[0], plain.iloc[2], check_names=False)
+
+
+def test_empty_reading_is_retried_sooner(live, monkeypatch):
+    _, box, t = live
+    st = L.blank(params={"s15_of_mode": "watch"})
+    st["last_bar"] = "2026-12-29 05:00:00"
+    monkeypatch.setattr(L, "quote", lambda i: (1000.0, 999.0, 1001.0, "upstox", {"instrument_key": "K"}))
+    at = lambda s: L.step(st, L.Bar(), t + pd.Timedelta(seconds=s)) or st["flow"]["at"]
+    box["m"] = None
+    first = at(0)
+    assert at(20) == first
+    box["m"] = dict(M)
+    second = at(31)
+    assert second != first and st["flow"]["readings"]
+    assert at(200) == second and at(332) != second

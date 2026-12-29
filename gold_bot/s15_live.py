@@ -299,8 +299,9 @@ def step(st, live_bar, t):
     live_bar.add(st, last, t)
     on_price(st, last, t)
     _pending(st, last, t, source, sp.get("instrument_key"))
-    if of_mode(st) != "off" and t - pd.Timestamp((st.get("flow") or {}).get("at") or "2000") >= pd.Timedelta(minutes=5):
-        read_flow(st, t)
+    fl = st.get("flow") or {}
+    if of_mode(st) != "off" and t - pd.Timestamp(fl.get("at") or "2000") >= pd.Timedelta(seconds=300 if fl.get("readings") else 30):
+        read_flow(st, t)  # every 5 minutes; sooner while there is no reading (just after a restart the feed is not back yet)
     expect = t.floor("15min") - M15  # the bar that has just closed
     if st.get("last_bar") and pd.Timestamp(st["last_bar"]) >= expect:
         return
