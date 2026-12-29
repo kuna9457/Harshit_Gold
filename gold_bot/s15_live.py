@@ -49,7 +49,7 @@ def blank(instrument="GOLDM", lots=1, params=None, setting=""):
     p = {**S.DEFAULTS, **(params or {}), "instrument": instrument}
     return dict(on=True, instrument=instrument, lots=int(lots), setting=setting, params=p, started=str(now_utc()),
                 last_bar="", positions={s: None for s in S.STRATEGIES}, trades=[], signals=[], filters={},
-                own_bars=[])
+                own_bars=[], pending={}, flow=None)
 
 
 # ---------------------------------------------------------------- prices
@@ -106,7 +106,8 @@ def _close(st, name, price, reason, t):
     tr = dict(strategy=name, side=pos["side"], signal_time=pos["signal_time"], entry_time=pos["entry_time"],
               exit_time=str(t), entry=pos["entry"], exit=float(price), stop_dist=pos["dist"], atr_1h=pos["A"],
               R=(side * (price - pos["entry"])) / pos["dist"], exit_reason=reason, bars=pos["bars"], lots=st["lots"],
-              contract=pos.get("contract"), source=pos.get("source"), **{k: round(float(v), 2) for k, v in r.items()})
+              contract=pos.get("contract"), source=pos.get("source"),
+              **{k: pos[k] for k in ("of", "of_ok", "of_checks") if k in pos}, **{k: round(float(v), 2) for k, v in r.items()})
     tr["R_net"] = tr["net_pnl"] / (pos["dist"] * pos["units"])
     st["trades"].append(tr)
     st["positions"][name] = None
@@ -128,6 +129,61 @@ def on_price(st, last, t):
             _close(st, name, last, why, t)
         elif pos.get("target") and side * (last - pos["target"]) >= 0:
             _close(st, name, pos["target"], "Take profit", t)  # a resting limit order fills at the target
+
+
+def of_mode(st):
+    """Sessions started before the order-flow check existed only watch: nothing is blocked until it is switched on."""
+    return st["params"].get("s15_of_mode") or "watch"
+
+
+def read_flow(st, t):
+    """Order-flow readings now, from the tick recorder's memory. None = no data (the trade then goes ahead as usual)."""
+    if of_mode(st) == "off":
+        return None
+    from . import flow_check, recorder
+    try:
+        ms = t.timestamp() * 1000
+        gold = recorder.recent("GOLD")[1] if st["instrument"] != "GOLD" else None
+        m = flow_check.metrics(recorder.recent(st["instrument"])[1], gold, ms)
+    except Exception as e:  # a problem here must never stop the trading loop
+        journal.activity("s15 order flow error", "error", error=journal.mask(e)[:200])
+        m = None
+    st["flow"] = dict(at=str(t), readings=m)
+    for pos in st["positions"].values():
+        if pos:
+            pos["flow_now"] = flow_check.holding(m, 1 if pos["side"] == "Long" else -1)
+    return m
+
+
+def _enter(st, name, side, k_time, entry, swing, A, t, source, contract, tag):
+    """Opens the paper position; returns why not, or an empty string."""
+    p = st["params"]
+    dist = max(side * (entry - swing) + p["s15_stop_pad_atr"] * A, p["s15_stop_min_atr"] * A)
+    if not np.isfinite(dist) or dist > p["s15_stop_max_atr"] * A:
+        return "stop too wide (> 4 ATR)"
+    tp = float(p.get("s15_tp_r") or 0)
+    st["positions"][name] = dict(side="Long" if side > 0 else "Short", signal_time=k_time, entry_time=str(t),
+                                 entry=entry, dist=float(dist), A=A, stop=entry - side * dist, best=entry,
+                                 bars=0, units=_units(st), contract=contract, source=source,
+                                 target=(entry + side * tp * dist) if tp > 0 else None, **tag)
+    journal.activity("s15 entry", strategy=name, side="Long" if side > 0 else "Short", price=entry, stop=round(entry - side * dist, 1),
+                     instrument=st["instrument"], order_flow=tag.get("of", ""))
+    return ""
+
+
+def _pending(st, last, t, source, contract):
+    """Entries that passed the check but wait (2 minutes at most) for a normal spread."""
+    for name, w in list((st.get("pending") or {}).items()):
+        late = t >= pd.Timestamp(w["until"])
+        m = None if late else read_flow(st, t)
+        if not late and m and m["wide"] and of_mode(st) == "on":
+            continue
+        why = "spread stayed wide" if late else _enter(st, name, w["side"], w["bar"], float(last), w["swing"], w["A"], t, source, contract, w["tag"])
+        del st["pending"][name]
+        for sg in st["signals"]:
+            if sg["strategy"] == name and sg["bar"] == w["bar"]:
+                sg.update(taken=not why, blocked=why, price=float(last))
+                journal.record("s15_signal", dict(sg))
 
 
 def on_bar(st, b, last, t, source, contract):
@@ -176,6 +232,8 @@ def on_bar(st, b, last, t, source, contract):
         if pos["stop"] != old:
             journal.activity("s15 stop moved", strategy=name, old=round(old, 1), new=round(pos["stop"], 1))
     # 2) new signals, each strategy on its own
+    from . import flow_check
+    m = read_flow(st, t)
     for name in S.STRATEGIES:
         if not p.get(f"s15_use_{name.lower()}") or st["positions"].get(name):
             continue
@@ -190,28 +248,24 @@ def on_bar(st, b, last, t, source, contract):
             why = "exited on this bar"
         elif not np.isfinite(A_now) or A_now <= 0:
             why = "no 1h ATR"
-        entry, dist = float(last), None
+        entry, mode = float(last), of_mode(st)
+        v = flow_check.verdict(m, 1 if sig > 0 else -1, p)
+        tag = flow_check.tags(v) if mode != "off" else {}
         if not why:
-            if side > 0:
-                swing = np.nanmin([row["swing_low"], row["h1_low_n"]])
-                dist = max(entry - swing + p["s15_stop_pad_atr"] * A_now, p["s15_stop_min_atr"] * A_now)
+            swing = float(np.nanmin([row["swing_low"], row["h1_low_n"]]) if side > 0 else np.nanmax([row["swing_high"], row["h1_high_n"]]))
+            if mode == "on" and not v["ok"]:
+                why = f"order flow {v['text']}, needs {v['need']}"
+            elif mode == "on" and v["wide"]:
+                why = "waiting for a normal spread"
+                st.setdefault("pending", {})[name] = dict(side=side, bar=str(k_time), swing=swing, A=A_now, tag=tag,
+                                                          until=str(t + pd.Timedelta(seconds=flow_check.WAIT)))
             else:
-                swing = np.nanmax([row["swing_high"], row["h1_high_n"]])
-                dist = max(swing - entry + p["s15_stop_pad_atr"] * A_now, p["s15_stop_min_atr"] * A_now)
-            if not np.isfinite(dist) or dist > p["s15_stop_max_atr"] * A_now:
-                why = "stop too wide (> 4 ATR)"
+                why = _enter(st, name, side, str(k_time), entry, swing, A_now, t, source, contract, tag)
         sg = dict(strategy=name, bar=str(k_time), side="Long" if sig > 0 else "Short", price=entry,
-                  taken=not why, blocked=why)
+                  taken=not why, blocked=why, **tag)
         st["signals"] = (st.get("signals") or [])[-199:] + [sg]
-        journal.record("s15_signal", sg)
-        if why:
-            continue
-        st["positions"][name] = dict(side="Long" if side > 0 else "Short", signal_time=str(k_time), entry_time=str(t),
-                                     entry=entry, dist=float(dist), A=A_now, stop=entry - side * dist, best=entry,
-                                     bars=0, units=_units(st), contract=contract, source=source,
-                                     target=(entry + side * float(p.get("s15_tp_r") or 0) * dist) if float(p.get("s15_tp_r") or 0) > 0 else None)
-        journal.activity("s15 entry", strategy=name, side=sg["side"], price=entry, stop=round(entry - side * dist, 1),
-                         instrument=st["instrument"])
+        if name not in (st.get("pending") or {}):  # a waiting entry is recorded once it is decided
+            journal.record("s15_signal", dict(sg))
 
 
 def _sig(row, s):
@@ -244,6 +298,9 @@ def step(st, live_bar, t):
     _status.update(price=last, source=source)
     live_bar.add(st, last, t)
     on_price(st, last, t)
+    _pending(st, last, t, source, sp.get("instrument_key"))
+    if of_mode(st) != "off" and t - pd.Timestamp((st.get("flow") or {}).get("at") or "2000") >= pd.Timedelta(minutes=5):
+        read_flow(st, t)
     expect = t.floor("15min") - M15  # the bar that has just closed
     if st.get("last_bar") and pd.Timestamp(st["last_bar"]) >= expect:
         return
@@ -311,11 +368,37 @@ def start(instrument="GOLDM", lots=1, params=None, setting=""):
     return st
 
 
+def set_order_flow(opts):
+    """Switches the order-flow check (off / watch / on) or its parts, also while a session runs. Open trades are not touched."""
+    from . import flow_check
+    with _lock:
+        st = get()
+        if not st:
+            raise RuntimeError("Start a 15m paper session first")
+        new = {k: opts[k] for k in flow_check.DEFAULTS if k in opts}
+        if new.get("s15_of_mode", "off") not in flow_check.MODES:
+            raise RuntimeError("Mode must be off, watch or on")
+        for k in new:
+            if k == "s15_of_min":
+                new[k] = min(max(int(new[k]), 1), len(flow_check.CHECKS))
+            elif k != "s15_of_mode":
+                new[k] = bool(new[k])
+        st["params"].update(new)
+        if of_mode(st) == "off":
+            st["flow"] = None
+            for pos in st["positions"].values():
+                if pos:
+                    pos.pop("flow_now", None)
+        _save(st)
+    journal.activity("s15 order flow changed", **new)
+
+
 def stop(close_positions=True):
     with _lock:
         st = get()
         if not st:
             return None
+        st["pending"] = {}
         if close_positions and any(st["positions"].values()):
             try:
                 last = quote(st["instrument"])[0]
@@ -341,6 +424,11 @@ def view():
                            **{"Win %": round((g["net_pnl"] > 0).mean() * 100, 1)},
                            **{"Profit factor": S.pf(g["net_pnl"])}))
     alive = _thread is not None and _thread.is_alive()
-    return dict(state={k: v for k, v in st.items() if k != "own_bars"}, running=alive, status=dict(_status),
+    from . import flow_check
+    of = {**flow_check.DEFAULTS, **{k: v for k, v in (st.get("params") or {}).items() if k in flow_check.DEFAULTS}}
+    of["s15_of_mode"] = of_mode(st) if st.get("params") else "watch"
+    m = (st.get("flow") or {}).get("readings")
+    return dict(order_flow=dict(settings=of, checks=flow_check.CHECKS, at=(st.get("flow") or {}).get("at"), readings=m,
+                                long=flow_check.verdict(m, 1, of), short=flow_check.verdict(m, -1, of)), state={k: v for k, v in st.items() if k != "own_bars"}, running=alive, status=dict(_status),
                 by_strategy=by, net=round(float(tr["net_pnl"].sum()), 0) if len(tr) else 0.0,
                 close_ist=str(MS.close_ist((now_utc() + MS.IST).normalize())))

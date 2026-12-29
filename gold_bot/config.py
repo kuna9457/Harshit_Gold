@@ -378,6 +378,14 @@ PARAMS.update({
     "s15_max_risk_rs": _p(G_S15, "Skip trades whose stop risks more than this many rupees (0 = off)", "float", 0.0, 0.0, 200000.0, 1000.0, sweep=False),
     "s15_flatten_at_close": _p(G_S15, "Close positions before the session close", "bool", False),
     "s15_lots": _p(G_S15, "Lots", "int", 1, 1, 50, 1, sweep=False),
+    "s15_of_mode": _p(G_S15, "Order flow check", "choice", "off", choices=["off", "watch", "on"], help="off: not used. watch: every signal is scored, nothing is blocked. on: signals with too few points are skipped. Needs recorded tick data."),
+    "s15_of_delta": _p(G_S15, "Order flow: 15 min delta agrees", "bool", True),
+    "s15_of_ofi": _p(G_S15, "Order flow: 5 min OFI agrees", "bool", True),
+    "s15_of_absorb": _p(G_S15, "Order flow: no absorption against the trade (last 5 min)", "bool", True),
+    "s15_of_book": _p(G_S15, "Order flow: 5-level book not strongly against", "bool", True),
+    "s15_of_gold": _p(G_S15, "Order flow: GOLD 5 min delta agrees", "bool", True),
+    "s15_of_spread": _p(G_S15, "Order flow: wait up to 2 min for a normal spread", "bool", True),
+    "s15_of_min": _p(G_S15, "Order flow: points needed (out of 5)", "int", 3, 1, 5, 1, sweep=False, help="With fewer checks ticked or available, the number needed shrinks in proportion."),
 })
 GROUP_ORDER.append(G_S15)
 

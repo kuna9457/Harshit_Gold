@@ -649,7 +649,7 @@ def s15_backtest(body: dict = Body(...)):
                    equity=[dict(t=t, v=v - eq.iloc[0]) for t, v in eq.items()] if len(eq) else [],
                    price=[dict(t=t, c=row.Close) for t, row in px.iloc[::step].iterrows()],
                    trades=tr.drop(columns=[c for c in ("units",) if c in tr]).iloc[::-1] if len(tr) else [],
-                   costs=r["costs"]))
+                   costs=r["costs"], flow=r["flow"]))
 
 
 # ---------------------------------------------------------------- macro and correlation view (information only)
@@ -672,6 +672,17 @@ def s15_live_start(body: dict = Body(...)):
         s15_live.start(inst, int(body.get("lots") or p.get("s15_lots") or 1), p, name)
     except RuntimeError as e:
         raise HTTPException(409, str(e))
+    return js(s15_live.view())
+
+
+@app.post("/api/s15/live/orderflow", dependencies=[Depends(auth), Depends(write_guard)])
+def s15_live_orderflow(body: dict = Body(...)):
+    """Order-flow check of the running paper session: off / watch / on, and which parts count."""
+    from gold_bot import s15_live
+    try:
+        s15_live.set_order_flow(body)
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(400, str(e))
     return js(s15_live.view())
 
 

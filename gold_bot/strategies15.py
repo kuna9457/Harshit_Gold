@@ -17,7 +17,9 @@ DEFAULTS = dict(
     strategy_mode="technical_15m", instrument="GOLDM", s15_use_s2=True, s15_use_s5=True, s15_use_s6=True,
     s15_allow_short=True, s15_short_needs_daily=True, s15_trail_atr=2.5, s15_stop_min_atr=1.5, s15_stop_max_atr=4.0,
     s15_stop_pad_atr=0.25, s15_swing_bars=5, s15_be_at_r=1.0, s15_max_hold_days=10, s15_ext_max_atr=2.5,
-    s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_tp_r=0.0, s15_tp_rs=0.0, s15_max_risk_rs=0.0, s15_lots=1)
+    s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_tp_r=0.0, s15_tp_rs=0.0, s15_max_risk_rs=0.0, s15_lots=1,
+    s15_of_mode="off", s15_of_delta=True, s15_of_ofi=True, s15_of_absorb=True, s15_of_book=True, s15_of_gold=True, s15_of_spread=True,
+    s15_of_min=3)  # order flow: see flow_check.py
 M15 = pd.Timedelta(minutes=15)
 
 
@@ -98,10 +100,11 @@ def filters(f, p):
     return long_ok.to_numpy(), short_ok.to_numpy()
 
 
-def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=None, roll_last=None):
+def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=None, roll_last=None, gate=None, only=None):
     """One strategy, one position at a time. Returns the trade list.
     cost_bps: research cost in R (round trip, on the entry price). units / costs: rupee P&L with MCX charges.
-    roll_last: timestamps of the last bar before each contract roll (a position is closed there)."""
+    roll_last: timestamps of the last bar before each contract roll (a position is closed there).
+    gate(i, bar, side) -> (take, entry shift, extra columns): the order-flow check, asked last. only: just the signal of bar i."""
     p = {**DEFAULTS, **(p or {})}
     O, H, L, C = (f[x].to_numpy(float) for x in ("Open", "High", "Low", "Close"))
     sig = f[f"sig_{strategy}"].to_numpy()
@@ -123,8 +126,8 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
     tp_rs = float(p.get("s15_tp_rs") or 0) if units else 0.0   # fixed rupee target per trade
     risk_cap = float(p.get("s15_max_risk_rs") or 0) if units else 0.0
     trades = []
-    i = 0
-    while i < n - 1:
+    i = 0 if only is None else int(only)
+    while i < n - 1 and (only is None or i == only):
         s = sig[i]
         side = 1 if (s > 0 and long_ok[i]) else (-1 if (s < 0 and short_ok[i]) else 0)
         A = A1[i]
@@ -142,6 +145,16 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
         if not np.isfinite(dist) or dist > mx * A or (risk_cap > 0 and dist * units > risk_cap):
             i += 1
             continue
+        extra = {}
+        if gate is not None:
+            take, shift, extra = gate(i, idx[i], side)
+            if take and shift:  # entered a little later, when the spread was normal again
+                entry += shift
+                dist = max(side * (entry - swing) + pad * A, mn * A)
+                take = dist <= mx * A
+            if not take:
+                i += 1
+                continue
         stop = entry - side * dist
         best = entry
         tp_pts = tp_rs / units if tp_rs > 0 else tp_r * dist
@@ -179,7 +192,7 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
         r = (side * (exit_px - entry) - entry * cost_bps / 1e4) / dist
         t = dict(strategy=strategy, side="Long" if side > 0 else "Short", signal_time=idx[i], entry_time=idx[j],
                  exit_time=idx[k] + M15, entry=entry, exit=exit_px, stop_dist=dist, atr_1h=A, R=r, exit_reason=reason,
-                 bars=k - j + 1)
+                 bars=k - j + 1, **extra)
         if units:
             t.update(_rupees(side, entry, exit_px, units, costs or {}))
             t["R_net"] = t["net_pnl"] / (dist * units)
@@ -252,12 +265,36 @@ def run(instrument="GOLDM", start=None, end=None, params=None, costs=None, lots=
     f = features(b, p, "mcx")
     rolls = roll_points(instrument) if bars is None else []
     on = [s for s in STRATEGIES if p.get(f"s15_use_{s.lower()}")]
-    parts = [simulate(f, s, p, "mcx", units=units, costs=c, roll_last=rolls) for s in on]
-    tr = pd.concat([x for x in parts if len(x)], ignore_index=True) if any(len(x) for x in parts) else pd.DataFrame()
-    if len(tr):
-        tr = tr[(tr["signal_time"] >= pd.Timestamp(start or "1900")) & (tr["signal_time"] <= pd.Timestamp(end or "2100") + pd.Timedelta(days=1))]
-        tr = tr.sort_values("entry_time").reset_index(drop=True)
-        tr["lots"] = lots
+    sim = lambda s, **k: simulate(f, s, p, "mcx", units=units, costs=c, roll_last=rolls, **k)
+
+    def join(parts):
+        parts = [x for x in parts if len(x)]
+        if not parts:
+            return pd.DataFrame()
+        t = pd.concat(parts, ignore_index=True)
+        t = t[(t["signal_time"] >= pd.Timestamp(start or "1900")) & (t["signal_time"] <= pd.Timestamp(end or "2100") + pd.Timedelta(days=1))]
+        t = t.sort_values("entry_time").reset_index(drop=True)
+        t["lots"] = lots
+        return t
+
+    flow = None
+    if p["s15_of_mode"] == "off":
+        tr = join([sim(s) for s in on])
+    else:
+        from . import flow_check
+        h = flow_check.History()
+        marked, blocked, lost = [], [], []
+        for s in on:
+            marked.append(sim(s, gate=flow_check.Gate(h, instrument, p, False, start, end)))
+            g = flow_check.Gate(h, instrument, p, True, start, end)
+            blocked.append(sim(s, gate=g))
+            for i, why, tag in g.skipped:
+                x = sim(s, only=i)
+                if len(x):
+                    lost.append(x.assign(skipped=why, **tag))
+        marked, blocked, lost = join(marked), join(blocked), join(lost)
+        tr = blocked if p["s15_of_mode"] == "on" else marked
+        flow = dict(flow_check.report(marked, blocked, lost, h.days(instrument)), mode=p["s15_of_mode"])
     cap = float(capital)
     eq = pd.Series(0.0, index=f.index)
     if len(tr):
@@ -281,7 +318,7 @@ def run(instrument="GOLDM", start=None, end=None, params=None, costs=None, lots=
     by_month = grp(tr["exit_time"].dt.to_period("M").astype(str).rename("month")) if len(tr) else pd.DataFrame()
     return dict(trades=tr, equity=eq, stats=stats, metrics=engine.metrics(eq) if len(eq) > 2 else {},
                 by_strategy=grp("strategy"), by_side=grp("side"), by_month=by_month, units=units, lots=lots,
-                first=b.index[0], last=b.index[-1], costs=c, features=f)
+                first=b.index[0], last=b.index[-1], costs=c, features=f, flow=flow)
 
 
 def summary(tr, eq):

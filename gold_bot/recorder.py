@@ -253,6 +253,21 @@ def csv_lines(day, contract):
         yield "\n".join(out) + "\n"
 
 
+def between(underlying, t0, t1):
+    """Rows with t0 < recv_ms <= t1 (epoch ms) as a DataFrame; during a contract change the newer contract only."""
+    at = lambda ms: datetime.fromtimestamp(ms // 60000 * 60, timezone.utc).replace(tzinfo=None)
+    db = _mongo()
+    if db is not None:
+        docs = list(db[COLL].find({"minute": {"$gte": at(t0), "$lte": at(t1)}, "underlying": underlying}).sort("minute", 1))
+    else:
+        docs = [d for d in _chunks() if d["underlying"] == underlying and at(t0) <= pd.Timestamp(d["minute"]) <= at(t1)]
+    if not docs:
+        return pd.DataFrame(columns=FIELDS, dtype=float)
+    text = [_pad(x) for d in docs if d["contract"] == docs[-1]["contract"] for x in zlib.decompress(d["data"]).decode().splitlines()]
+    f = pd.read_csv(io.StringIO("\n".join(text)), names=FIELDS, header=None).sort_values("recv_ms", kind="stable")
+    return f[(f.recv_ms > t0) & (f.recv_ms <= t1)].reset_index(drop=True)
+
+
 class _Pipe:
     """What zipfile writes to: hands the bytes on at once, so the zip never sits in memory."""
     def __init__(self):
