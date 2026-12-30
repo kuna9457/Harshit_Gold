@@ -675,12 +675,13 @@ def s15_live_start(body: dict = Body(...)):
     return js(s15_live.view())
 
 
+@app.post("/api/s15/live/options", dependencies=[Depends(auth), Depends(write_guard)])
 @app.post("/api/s15/live/orderflow", dependencies=[Depends(auth), Depends(write_guard)])
 def s15_live_orderflow(body: dict = Body(...)):
-    """Order-flow check of the running paper session: off / watch / on, and which parts count."""
+    """Order-flow check and trend-filter parts of the running paper session."""
     from gold_bot import s15_live
     try:
-        s15_live.set_order_flow(body)
+        s15_live.set_options(body)
     except (RuntimeError, ValueError) as e:
         raise HTTPException(400, str(e))
     return js(s15_live.view())

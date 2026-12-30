@@ -18,6 +18,7 @@ DEFAULTS = dict(
     s15_allow_short=True, s15_short_needs_daily=True, s15_trail_atr=2.5, s15_stop_min_atr=1.5, s15_stop_max_atr=4.0,
     s15_stop_pad_atr=0.25, s15_swing_bars=5, s15_be_at_r=1.0, s15_max_hold_days=10, s15_ext_max_atr=2.5,
     s15_z_level=1.0, s15_stoch_lo=25.0, s15_stoch_hi=75.0, s15_flatten_at_close=False, s15_tp_r=0.0, s15_tp_rs=0.0, s15_max_risk_rs=0.0, s15_lots=1,
+    s15_tf_h4=True, s15_tf_h1=True, s15_tf_ext=True, s15_tf_m15=False,  # parts of the trend filter
     s15_of_mode="off", s15_of_delta=True, s15_of_ofi=True, s15_of_absorb=True, s15_of_book=True, s15_of_gold=True, s15_of_spread=True,
     s15_of_min=3)  # order flow: see flow_check.py
 M15 = pd.Timedelta(minutes=15)
@@ -62,6 +63,7 @@ def features(b15, p=None, align="mcx"):
     f["d1_short"] = on_base(((ed < ed.shift(3)) & (d1["Close"] < ed)).astype(float), kd, decide)
 
     c, h, l, v = b["Close"], b["High"], b["Low"], b["Volume"]
+    f["m15_trend"] = np.sign(ema(c, 20) - ema(c, 50))
     # S2: session VWAP (reset each MCX session in IST, or each UTC day for the research)
     key = ms.session_day(b.index) if align == "mcx" else b.index.normalize()
     tp = (h + l + c) / 3
@@ -89,15 +91,38 @@ def features(b15, p=None, align="mcx"):
     return f
 
 
+def filter_parts(f, p, side):
+    """The switched-on parts of the trend filter for one side: [(reason when it fails, passes per bar)]."""
+    up, x = side > 0, []
+    p = {**DEFAULTS, **p}
+    if not up and not p["s15_allow_short"]:
+        x.append(("shorts are switched off", f["h1_ext"] * 0 == 1))
+    if p["s15_tf_h4"]:
+        x.append((f"4h trend is not {'up' if up else 'down'}", f["h4_long" if up else "h4_short"] == 1))
+    if p["s15_tf_h1"]:
+        x.append((f"1h trend is not {'up' if up else 'down'}", f["h1_trend"] * side > 0))
+    if p["s15_tf_ext"]:
+        x.append((f"too stretched from the 1h average (limit {p['s15_ext_max_atr']:g} ATR)", f["h1_ext"] * side < p["s15_ext_max_atr"]))
+    if p["s15_tf_m15"]:
+        x.append((f"15m trend is not {'up' if up else 'down'}", f["m15_trend"] * side > 0))
+    if not up and p["s15_short_needs_daily"]:
+        x.append(("daily trend is not down", f["d1_short"] == 1))
+    return x
+
+
 def filters(f, p):
-    """Long / short allowed on each bar (shared EMA-stack filter)."""
-    long_ok = (f["h4_long"] == 1) & (f["h1_trend"] > 0) & (f["h1_ext"] < p["s15_ext_max_atr"])
-    short_ok = (f["h4_short"] == 1) & (f["h1_trend"] < 0) & (f["h1_ext"] > -p["s15_ext_max_atr"])
-    if p["s15_short_needs_daily"]:
-        short_ok &= f["d1_short"] == 1
-    if not p["s15_allow_short"]:
-        short_ok &= False
-    return long_ok.to_numpy(), short_ok.to_numpy()
+    """Long / short allowed on each bar: every switched-on part of the trend filter must pass."""
+    def ok(side):
+        out = np.ones(len(f), bool)
+        for _, passes in filter_parts(f, p, side):
+            out &= passes.to_numpy(bool)
+        return out
+    return ok(1), ok(-1)
+
+
+def why_not(f, p, side):
+    """The parts that block this side on the last bar, as text ('' = allowed)."""
+    return ", ".join(name for name, passes in filter_parts(f.iloc[-1:], p, side) if not bool(passes.iloc[0]))
 
 
 def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=None, roll_last=None, gate=None, only=None):
@@ -157,6 +182,7 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
                 continue
         stop = entry - side * dist
         best = entry
+        flips = TR1[i] == side  # a trade taken against the 1h trend (1h filter off) has no flip to exit on
         tp_pts = tp_rs / units if tp_rs > 0 else tp_r * dist
         exit_px = reason = None
         k = j
@@ -168,7 +194,7 @@ def simulate(f, strategy, p=None, align="mcx", cost_bps=0.0, units=None, costs=N
             elif (tp_r > 0 or tp_rs > 0) and ((side > 0 and H[k] >= entry + tp_pts) or (side < 0 and L[k] <= entry - tp_pts)):
                 tgt = entry + side * tp_pts
                 exit_px, reason = (max(tgt, O[k]) if side > 0 else min(tgt, O[k])), "Take profit"
-            elif TR1[k] == -side:
+            elif flips and TR1[k] == -side:
                 exit_px, reason = C[k], "1h trend flip"
             elif (align == "utc" and k - j + 1 >= hold_bars) or (align == "mcx" and idx[k] + M15 - idx[j] >= hold_time):
                 exit_px, reason = C[k], "Time (10 days)"

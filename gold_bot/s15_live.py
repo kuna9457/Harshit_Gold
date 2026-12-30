@@ -155,7 +155,7 @@ def read_flow(st, t):
     return m
 
 
-def _enter(st, name, side, k_time, entry, swing, A, t, source, contract, tag):
+def _enter(st, name, side, k_time, entry, swing, A, t, source, contract, tag, h1_with=True):
     """Opens the paper position; returns why not, or an empty string."""
     p = st["params"]
     dist = max(side * (entry - swing) + p["s15_stop_pad_atr"] * A, p["s15_stop_min_atr"] * A)
@@ -163,7 +163,7 @@ def _enter(st, name, side, k_time, entry, swing, A, t, source, contract, tag):
         return "stop too wide (> 4 ATR)"
     tp = float(p.get("s15_tp_r") or 0)
     st["positions"][name] = dict(side="Long" if side > 0 else "Short", signal_time=k_time, entry_time=str(t),
-                                 entry=entry, dist=float(dist), A=A, stop=entry - side * dist, best=entry,
+                                 h1_with=bool(h1_with), entry=entry, dist=float(dist), A=A, stop=entry - side * dist, best=entry,
                                  bars=0, units=_units(st), contract=contract, source=source,
                                  target=(entry + side * tp * dist) if tp > 0 else None, **tag)
     journal.activity("s15 entry", strategy=name, side="Long" if side > 0 else "Short", price=entry, stop=round(entry - side * dist, 1),
@@ -178,7 +178,7 @@ def _pending(st, last, t, source, contract):
         m = None if late else read_flow(st, t)
         if not late and m and m["wide"] and of_mode(st) == "on":
             continue
-        why = "spread stayed wide" if late else _enter(st, name, w["side"], w["bar"], float(last), w["swing"], w["A"], t, source, contract, w["tag"])
+        why = "spread stayed wide" if late else _enter(st, name, w["side"], w["bar"], float(last), w["swing"], w["A"], t, source, contract, w["tag"], w.get("h1_with", True))
         del st["pending"][name]
         for sg in st["signals"]:
             if sg["strategy"] == name and sg["bar"] == w["bar"]:
@@ -194,7 +194,8 @@ def on_bar(st, b, last, t, source, contract):
     k_time = f.index[-1]
     long_ok, short_ok = S.filters(f, p)
     lo, so = bool(long_ok[-1]), bool(short_ok[-1])
-    st["filters"] = dict(bar=str(k_time), long_ok=lo, short_ok=so,
+    st["filters"] = dict(bar=str(k_time), long_ok=lo, short_ok=so, long_why=S.why_not(f, p, 1), short_why=S.why_not(f, p, -1),
+                         m15_trend=float(row.get("m15_trend", 0) or 0),
                          h4_long=row.get("h4_long") == 1, h4_short=row.get("h4_short") == 1,
                          h1_trend=float(row["h1_trend"]) if row["h1_trend"] == row["h1_trend"] else None,
                          h1_ext=None if row["h1_ext"] != row["h1_ext"] else round(float(row["h1_ext"]), 2),
@@ -214,7 +215,7 @@ def on_bar(st, b, last, t, source, contract):
             _close(st, name, min(pos["stop"], float(row["Open"])), "Stop (bar)", t); continue
         if side < 0 and row["High"] >= pos["stop"]:
             _close(st, name, max(pos["stop"], float(row["Open"])), "Stop (bar)", t); continue
-        if trend == -side:
+        if trend == -side and pos.get("h1_with", True):
             _close(st, name, last, "1h trend flip", t); continue
         if t - pd.Timestamp(pos["entry_time"]) >= pd.Timedelta(days=float(p["s15_max_hold_days"])):
             _close(st, name, last, "Time (10 days)", t); continue
@@ -243,7 +244,7 @@ def on_bar(st, b, last, t, source, contract):
         side = 1 if (sig > 0 and lo) else (-1 if (sig < 0 and so) else 0)
         why = ""
         if side == 0:
-            why = "trend filter"
+            why = "trend filter: " + S.why_not(f, p, 1 if sig > 0 else -1)
         elif st.get("exit_bar", {}).get(name) == str(k_time):
             why = "exited on this bar"
         elif not np.isfinite(A_now) or A_now <= 0:
@@ -257,10 +258,10 @@ def on_bar(st, b, last, t, source, contract):
                 why = f"order flow {v['text']}, needs {v['need']}"
             elif mode == "on" and v["wide"]:
                 why = "waiting for a normal spread"
-                st.setdefault("pending", {})[name] = dict(side=side, bar=str(k_time), swing=swing, A=A_now, tag=tag,
+                st.setdefault("pending", {})[name] = dict(side=side, bar=str(k_time), swing=swing, A=A_now, tag=tag, h1_with=trend == side,
                                                           until=str(t + pd.Timedelta(seconds=flow_check.WAIT)))
             else:
-                why = _enter(st, name, side, str(k_time), entry, swing, A_now, t, source, contract, tag)
+                why = _enter(st, name, side, str(k_time), entry, swing, A_now, t, source, contract, tag, trend == side)
         sg = dict(strategy=name, bar=str(k_time), side="Long" if sig > 0 else "Short", price=entry,
                   taken=not why, blocked=why, **tag)
         st["signals"] = (st.get("signals") or [])[-199:] + [sg]
@@ -369,14 +370,17 @@ def start(instrument="GOLDM", lots=1, params=None, setting=""):
     return st
 
 
-def set_order_flow(opts):
-    """Switches the order-flow check (off / watch / on) or its parts, also while a session runs. Open trades are not touched."""
+TREND = ("s15_tf_h4", "s15_tf_h1", "s15_tf_ext", "s15_tf_m15", "s15_short_needs_daily")
+
+
+def set_options(opts):
+    """Changes the order-flow check or the parts of the trend filter, also while a session runs. Open trades are not touched."""
     from . import flow_check
     with _lock:
         st = get()
         if not st:
             raise RuntimeError("Start a 15m paper session first")
-        new = {k: opts[k] for k in flow_check.DEFAULTS if k in opts}
+        new = {k: opts[k] for k in (*flow_check.DEFAULTS, *TREND) if k in opts}
         if new.get("s15_of_mode", "off") not in flow_check.MODES:
             raise RuntimeError("Mode must be off, watch or on")
         for k in new:
@@ -391,7 +395,7 @@ def set_order_flow(opts):
                 if pos:
                     pos.pop("flow_now", None)
         _save(st)
-    journal.activity("s15 order flow changed", **new)
+    journal.activity("s15 checks changed", **new)
 
 
 def stop(close_positions=True):
@@ -429,7 +433,8 @@ def view():
     of = {**flow_check.DEFAULTS, **{k: v for k, v in (st.get("params") or {}).items() if k in flow_check.DEFAULTS}}
     of["s15_of_mode"] = of_mode(st) if st.get("params") else "watch"
     m = (st.get("flow") or {}).get("readings")
-    return dict(order_flow=dict(settings=of, checks=flow_check.CHECKS, at=(st.get("flow") or {}).get("at"), readings=m,
+    pr = {**S.DEFAULTS, **(st.get("params") or {})}
+    return dict(trend={k: bool(pr[k]) for k in TREND}, order_flow=dict(settings=of, checks=flow_check.CHECKS, at=(st.get("flow") or {}).get("at"), readings=m,
                                 long=flow_check.verdict(m, 1, of), short=flow_check.verdict(m, -1, of)), state={k: v for k, v in st.items() if k != "own_bars"}, running=alive, status=dict(_status),
                 by_strategy=by, net=round(float(tr["net_pnl"].sum()), 0) if len(tr) else 0.0,
                 close_ist=str(MS.close_ist((now_utc() + MS.IST).normalize())))
